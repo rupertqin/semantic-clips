@@ -1,0 +1,101 @@
+# semantic-video 配置(针对黑白慢电影/长镜头调优)
+# 用法: semantic-video analyze <视频> -c config.yaml
+
+detection:
+  method: adaptive
+  # 阈值越小越敏感(切点越多)。3.0 适合常规影片;
+  # 慢电影/长镜头(如都灵之马)可降到 2.0 抓更多弱切点。
+  threshold: 3.0
+  min_scene_len: 15            # 最小场景长度(帧)
+  min_duration: 3.0            # <3s 的碎片并入前一场景
+  luma_only: false             # 黑白片只比亮度; 留 false 会按视频内容自动开启
+  min_content_val: 15.0        # 触发切点的最小帧差(默认); 慢电影可降到 3~8
+  window_width: 2              # 滚动均值窗口(帧, 默认); 慢电影可降到 1
+  frame_skip: 2                # 跳帧(每3帧取1帧); 快切片设0
+  backend: auto                # 检测帧源: auto(优先 ffmpeg 硬解)/opencv; 4K HEVC 快约4-7倍
+  detect_scale: 320            # 检测时缩到长边像素; 320 足够(检测器内部再缩到~256)
+
+# 视觉采样
+sampling:
+  max_frames: 6
+  downscale: 640
+  motion_gap: 0.5
+  denoise: true                # 黑白片算运动量帧差前高斯去噪(抑制颗粒虚高)
+  bw_saturation: 8.0           # 采样帧平均饱和度低于此值 -> 判为黑白片
+
+# 音频分析(需 ffmpeg)
+audio:
+  enabled: true
+  sample_rate: 16000
+  window: 0.025
+  hop: 0.010
+  rms_silence: 0.01
+  zcr_speech: 0.10
+
+# 语义分类
+semantic:
+  motion_static: 0.6
+  motion_smooth: 2.5
+  face_ratio: 0.35
+  text_score: 0.05
+  speech_ratio: 0.30
+  music_ratio: 0.50
+  silence_ratio: 0.80
+  pace_fast: 1.0
+  pace_slow: 3.0
+  pace_long: 8.0
+  bw_motion_static: 1.0        # 黑白片阈值覆盖
+  bw_motion_smooth: 4.0
+  bw_text_score: 0.10
+
+# 内容标签(经典 CV: 字幕/光线/色调/运镜/动态; 景别/内容/情绪由 Qwen 生成)
+tagging:
+  face: 0.35                  # 打斗判定(人脸检测已移除, 保留)
+  subtitle_text: 0.03         # 底部 1/3 边缘密度 -> 有字幕
+  action: 2.5                 # 平均帧差 -> 运动
+  fight: 8.0                  # 人物 + 平均帧差 -> 打斗
+  bw_action: 4.0              # 黑白片"运动"阈值
+  bright_level: 150.0         # 明亮
+  dim_bright: 70.0            # 昏暗
+  night_bright: 40.0          # 夜晚
+  dusk_lo: 60.0               # 黄昏亮度下限
+  dusk_hi: 150.0              # 黄昏亮度上限
+  dusk_warm: 18.0             # 黄昏暖色差
+  warm_tone: 15.0             # 暖调
+  cool_tone: 15.0             # 冷调
+  move_static: 1.5            # 运镜: 固定
+  move_zoom: 0.35             # 推/拉
+  move_coherent: 0.45         # 摇移
+
+# 子镜头内容分割(长镜头内部按累计内容变化切分)
+subshot:
+  enabled: true               # 关闭则只按镜头边界切
+  min_length: 20.0            # 仅对时长 >= 此秒数的镜头做子镜头切分
+  gap: 3.0                    # 内容对比采样间隔(秒)
+  flux_threshold: 300.0       # 累计内容变化量阈值; 越大子镜头越少/越长
+  min_sub_length: 8.0         # 合并短于此秒数的子镜头
+
+# 切片语义(Qwen2.5-VL 一次生成 描述+情绪+景别+内容; 需 pip install mlx-vlm; 未装则自动跳过)
+caption:
+  enabled: true
+  model: mlx-community/Qwen2.5-VL-3B-Instruct-4bit
+  prompt: 请用中文分析这张图片，严格按以下七个字段各一行输出，每行不超过18字，不要多余解释：场景（地点/环境）；人物（有哪些人及特征，无则写无）；动作（正在发生什么）；叙事（这一幕在表达什么/氛围）；情绪（从温馨/紧张/悲伤/欢快/压抑/神秘/浪漫/宁静/热闹/孤独/恐怖/冷峻中选1-2个）；景别（从特写/近景/中景/全景/空镜中选一个）；内容（只从 人物/动物/建筑/风景/车辆/物品/文字 中选一个）。
+  max_frames: 1
+  max_tokens: 200                  # 只是保险丝: 实测约 36 token 就自然停, 改大改小耗时不变
+  image_size: 640                  # 实测 768->3.8s, 640->2.8s(视觉 token/prefill 更少)
+  reuse_feature_frames: true   # 复用特征抽帧(采样含中点), caption 不再单独 seek(4K 约省 0.45s/clip)
+  reuse_max_gap: 2.0           # 兜底: 最近采样帧与目标时刻偏差超过此值才回退精确 seek
+
+# 输出
+output:
+  dir: output
+  extract: false
+  extract_format: mp4
+  extract_prefix: scene
+  ffmpeg: ffmpeg
+
+# 数据库
+database:
+  path: null
+
+jobs: 1

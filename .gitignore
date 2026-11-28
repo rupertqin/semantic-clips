@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# 本项目产物（视频处理结果，不提交）
+output/
+
+# 系统文件
+.DS_Store
+
+
+.codebuddy

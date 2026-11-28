@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "semantic-video"
+version = "0.1.0"
+description = "Scene-detect, slice, and semantically tag videos into self-media-ready material — without moving the source files."
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "semantic-video" }]
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python-headless>=4.8",
+    "scenedetect>=0.6.3",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+caption = ["mlx-vlm>=0.1.0"]  # Apple Silicon 专用(MLX), 切片语义(描述/情绪/景别/内容)
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+semantic-video = "semantic_video.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+# 广告检测用的 Swift OCR 源码随包分发(运行时用 swiftc 编译, 无 pip 依赖)
+semantic_video = ["tools/*.swift"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
