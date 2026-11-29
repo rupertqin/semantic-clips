@@ -375,23 +375,71 @@ class Database:
         row = self._conn.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
         return dict(row) if row else None
 
-    def delete_video(self, video_id: int) -> Optional[dict[str, Any]]:
-        """删除某视频及其全部切片与标签关联(外键级联), 源视频文件不动。
+    def videos_under(self, directory: str) -> list[dict[str, Any]]:
+        """列出源文件位于 ``directory`` 下(含自身)的全部视频。
 
-        返回被删除的视频记录; 若不存在返回 None。
+        用绝对路径做前缀匹配(要求整段目录名相等), 避免 ``/Volumes/T9`` 误匹配
+        ``/Volumes/T9x``; 目录本身已被拔掉/移除时也能按记录里的路径匹配。
+        """
+        root = os.path.abspath(directory).rstrip(os.sep) or os.sep
+        prefix = root + os.sep if root != os.sep else os.sep
+        out = []
+        for video in self.list_videos():
+            path = os.path.abspath(video["path"])
+            if path == root or path.startswith(prefix):
+                out.append(video)
+        return out
+
+    def delete_video(self, video_id: int) -> Optional[dict[str, Any]]:
+        """删除某视频及其全部切片/标签关联/广告事件/产物文件, 源视频文件不动。
+
+        级联链: ``videos`` -> ``scenes`` -> ``scene_tags`` / ``event_clips``;
+        ``videos`` -> ``events`` -> ``event_evidence``。
+        额外清理: ``scenes_fts`` 索引行、数据库记录的缩略图与切片文件
+        (只删记录里的确切路径, 删空目录用 ``rmdir``, 不做递归删除)。
+
+        返回被删除的视频记录(含 ``deleted_files`` 文件数); 不存在返回 None。
         """
         video = self.get_video(video_id)
         if video is None:
             return None
-        if self.fts_enabled:
-            self._conn.execute(
-                "DELETE FROM scenes_fts WHERE scene_id IN "
-                "(SELECT id FROM scenes WHERE video_id = ?)",
-                (video_id,),
+        rows = self._conn.execute(
+            "SELECT id, thumbnail_path, clip_path FROM scenes WHERE video_id = ?",
+            (video_id,),
+        ).fetchall()
+        scene_ids = [int(r["id"]) for r in rows]
+        paths = [p for r in rows for p in (r["thumbnail_path"], r["clip_path"]) if p]
+
+        if self.fts_enabled and scene_ids:
+            self._conn.executemany(
+                "DELETE FROM scenes_fts WHERE scene_id = ?", [(i,) for i in scene_ids]
             )
+        # 外键已 ON DELETE CASCADE, 这里显式再删一次: 兼容早期没建外键的库
+        self._conn.execute("DELETE FROM events WHERE video_id = ?", (video_id,))
         self._conn.execute("DELETE FROM videos WHERE id = ?", (video_id,))
         self._conn.commit()
+
+        video["deleted_files"] = self._remove_files(paths)
         return video
+
+    @staticmethod
+    def _remove_files(paths: list[str]) -> int:
+        """删掉记录在案的产物文件, 并回收变空的目录。"""
+        removed = 0
+        parents: set[str] = set()
+        for path in paths:
+            parents.add(os.path.dirname(path))
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                continue
+        for directory in sorted(parents, key=len, reverse=True):
+            try:
+                os.rmdir(directory)  # 只有空了才会成功
+            except OSError:
+                pass
+        return removed
 
     def list_videos(self, tag: Optional[str] = None) -> list[dict[str, Any]]:
         sql = """SELECT v.id, v.path, v.name, v.width, v.height, v.fps, v.duration,

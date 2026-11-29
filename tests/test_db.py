@@ -340,3 +340,33 @@ def test_scenes_without_description_and_update(tmp_path):
     ).fetchone()
     assert row["description"] != "机器描述"
     db.close()
+
+
+def test_delete_video_removes_events_and_files(tmp_path):
+    from semantic_video import events
+    from semantic_video.ads import AdCandidate
+
+    db = Database(str(tmp_path / "del.db"))
+    vid = db.upsert_video(VideoInfo(path="/v/a.mp4", name="a.mp4"))
+    db.replace_scenes(vid, [_result(0, 0, 2), _result(1, 2, 4)])
+    events.save_candidates(db, vid, [AdCandidate(start=0.0, end=4.0, confidence=0.9)])
+
+    scenes = db.list_scenes(vid)
+    thumbs, clips = tmp_path / "thumbs", tmp_path / "clips"
+    thumbs.mkdir(); clips.mkdir()
+    for row in scenes:
+        (thumbs / f"{row['id']}.jpg").write_bytes(b"x")
+        (clips / f"{row['id']}.mp4").write_bytes(b"x")
+        db.conn.execute(
+            "UPDATE scenes SET thumbnail_path = ?, clip_path = ? WHERE id = ?",
+            (str(thumbs / f"{row['id']}.jpg"), str(clips / f"{row['id']}.mp4"), row["id"]),
+        )
+    db.commit()
+
+    video = db.delete_video(vid)
+    assert video["deleted_files"] == 4                      # 2 缩略图 + 2 切片
+    assert not thumbs.exists() and not clips.exists()   # 空目录被回收
+    for table in ("events", "event_clips", "event_evidence", "scenes", "scene_tags"):
+        n = db.conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+        assert n == 0, table
+    db.close()

@@ -66,6 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-vlm", action="store_true", help="scan-ads: 跳过 VLM 复核")
     p.add_argument("--max-keyframes", type=int, help="scan-ads: 单视频最多处理的关键帧数")
     p.add_argument("--force", action="store_true", help="thumbs: 重新生成已有缩略图")
+    p.add_argument("-y", "--yes", action="store_true", help="delete: 跳过确认直接删除")
     p.add_argument("--no-caption", action="store_true", help="analyze: 跳过语义描述(快几十倍, 只建 CV 标签)")
 
     p.add_argument(
@@ -80,7 +81,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "inputs",
         nargs="*",
-        help="analyze/detect: 视频文件或目录; scenes/export/extract/delete: 视频 id 或路径",
+        help=(
+            "analyze/detect: 视频文件或目录; delete: 视频 id / 文件路径 / 目录(递归匹配已入库记录); "
+            "scenes/export/extract: 视频 id 或路径"
+        ),
     )
     return p
 
@@ -647,17 +651,72 @@ def _cmd_label(args: argparse.Namespace, cfg: Config) -> int:
 
 
 def _cmd_delete(args: argparse.Namespace, cfg: Config) -> int:
-    ref = _require_inputs(args, "semantic-video delete <视频 id 或路径>")
-    if ref is None:
+    """删除已入库影片的记录与产物; 支持 id / 路径 / 文件名 / 目录(递归匹配)。"""
+    if not args.inputs:
+        print(
+            "缺少参数, 用法: semantic-video delete <视频 id | 文件路径 | 目录> [--dry-run] [--yes]",
+            file=sys.stderr,
+        )
         return 1
+
     with dbmod.Database(dbmod.db_path(cfg)) as db:
-        vid = db.resolve_video(ref)
-        if vid is None:
-            print(f"未找到视频: {ref}", file=sys.stderr)
+        all_videos = db.list_videos()
+        by_id = {int(v["id"]): v for v in all_videos}   # 带 scene_count, 统一形状
+        targets: dict[int, dict] = {}
+        for ref in args.inputs:
+            matched = 0
+            vid = db.resolve_video(ref)
+            if vid is not None and vid in by_id:
+                targets[vid] = by_id[vid]
+                matched += 1
+            # 目录 / 路径前缀: 即使目录已被拔掉, 也能按记录里的路径匹配
+            root = os.path.abspath(ref).rstrip(os.sep) or os.sep
+            prefix = root + os.sep if root != os.sep else os.sep
+            for video in all_videos:
+                path = os.path.abspath(video["path"])
+                if (path == root or path.startswith(prefix)) and video["id"] not in targets:
+                    targets[video["id"]] = video
+                    matched += 1
+            if not matched:
+                print(f"未找到匹配的视频: {ref}", file=sys.stderr)
+
+        if not targets:
+            print("没有可删除的记录", file=sys.stderr)
             return 1
-        n = len(db.list_scenes(vid))
-        video = db.delete_video(vid)
-    print(f"已删除视频「{video['name']}」及其 {n} 个切片(源视频文件未动)")
+
+        rows = sorted(targets.values(), key=lambda v: v["id"])
+        total_scenes = sum(int(v["scene_count"] or 0) for v in rows)
+        print(f"将删除 {len(rows)} 个已入库视频的记录(共 {total_scenes} 个切片):")
+        for video in rows:
+            print(f"  id{video['id']:>3}  {video['scene_count']:>4} 切片  {video['name']}")
+
+        if args.dry_run:
+            print("--dry-run: 未做任何删除")
+            return 0
+
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print(
+                    "检测到非交互环境; 确认无误请加 --yes 重跑(不会删除源视频文件)",
+                    file=sys.stderr,
+                )
+                return 1
+            answer = input("确认删除以上记录? 源视频文件不会被删除 [y/N] ")
+            if answer.strip().lower() not in ("y", "yes"):
+                print("已取消")
+                return 0
+
+        files = 0
+        removed = 0
+        for video in rows:
+            result = db.delete_video(int(video["id"]))
+            if result is None:
+                continue
+            removed += 1
+            files += int(result.get("deleted_files") or 0)
+
+    extra = f", 清理 {files} 个产物文件(缩略图/切片)" if files else ""
+    print(f"已删除 {removed} 个视频记录{extra}(源视频文件未动)")
     return 0
 
 

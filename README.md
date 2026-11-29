@@ -104,7 +104,12 @@ semantic-video export 1 --tag 人物 --out 人物素材.csv       # 按标签导
 semantic-video export 1 --shot-type static --min-duration 3 # 结构化筛选后导出
 semantic-video export 1 --exclude-ads                     # 排除落在广告事件里的切片
 semantic-video extract sv_test.mp4       # 从数据库重新切片段
-semantic-video delete sv_test.mp4        # 删除某视频及其全部切片/标签(源视频不动)
+
+# 删除入库记录(源视频不动): 支持 id / 路径 / 目录
+semantic-video delete sv_test.mp4                    # 单部
+semantic-video delete /Volumes/T9/Movies --dry-run   # 先看目录下会删哪些
+semantic-video delete /Volumes/T9/Movies --yes       # 批量删除该目录下所有已入库记录
+semantic-video delete /Volumes/T9/Movies             # 不带 --yes 会先列清单并要求确认(y/N)
 ```
 
 `scenes/export/extract` 里的视频参数既可以是 `id`，也可以是路径或文件名。
