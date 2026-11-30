@@ -4,7 +4,7 @@ import pytest
 from semantic_video import features
 from semantic_video.config import SamplingConfig
 from semantic_video.features import _frame_diff_mean, is_grayscale
-from semantic_video.models import Scene
+from semantic_video.models import MediaUnit
 
 
 def _gray(w=64, h=64, val=128):
@@ -47,7 +47,7 @@ class _FakeCap:
 
 def test_sample_scene_frames_returns_times_and_includes_midpoint():
     cap = _FakeCap([_gray()] * 10)
-    scene = Scene(index=0, start=0.0, end=10.0)
+    scene = MediaUnit(index=0, start_time=0.0, end_time=10.0)
     samples = features.sample_scene_frames(cap, scene, 1.0, SamplingConfig(max_frames=6))
     assert len(samples) == 6
     times = [round(t, 1) for t, _ in samples]
@@ -63,7 +63,7 @@ def test_analyze_visual_uses_provided_frames(monkeypatch):
     monkeypatch.setattr(features, "_motion_and_flow", lambda *a, **k: (0.0, 0.0, 0.0, 0.0))
 
     frame = _gray(val=200)
-    scene = Scene(index=0, start=0.0, end=1.0)
+    scene = MediaUnit(index=0, start_time=0.0, end_time=1.0)
     feat = features.analyze_visual(
         None, scene, 24.0, SamplingConfig(), frames=[frame]
     )

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "semantic-video"
 version = "0.1.0"
-description = "Scene-detect, slice, and semantically tag videos into self-media-ready material — without moving the source files."
+description = "Register, slice, and semantically tag videos, audio, and images into a searchable local library — without moving the source files."
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "semantic-video" }]
@@ -17,7 +17,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-caption = ["mlx-vlm>=0.1.0"]  # Apple Silicon 专用(MLX), 切片语义(描述/情绪/景别/内容)
+caption = ["mlx-vlm>=0.1.0"]  # Apple Silicon 专用(MLX), 切片/图片语义(描述/情绪/景别/内容)
+audio = ["torch>=2.0", "transformers>=4.40"]  # CLAP 零样本音频标签与音文向量(可选)
 dev = ["pytest>=7.0"]
 
 [project.scripts]

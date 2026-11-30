@@ -23,14 +23,96 @@ sampling:
   denoise: true                # 黑白片算运动量帧差前高斯去噪(抑制颗粒虚高)
   bw_saturation: 8.0           # 采样帧平均饱和度低于此值 -> 判为黑白片
 
-# 音频分析(需 ffmpeg)
+# 音频(需 ffmpeg)
 audio:
   enabled: true
-  sample_rate: 16000
+  sample_rate: 16000          # 视频音轨分析用; DSP 特征另见 audio.dsp
   window: 0.025
   hop: 0.010
   rms_silence: 0.01
   zcr_speech: 0.10
+
+  # 音频 DSP 特征(纯 numpy, 不依赖 librosa): 响度/峰值/BPM/谱质心/谱平坦度/
+  # 谱滚降/过零率/静音占比/淡入淡出。只产出可测量的技术特征, 不产生语义标签。
+  dsp:
+    sample_rate: 16000
+    n_fft: 2048
+    hop: 512
+    silence_db: -40.0         # 低于此帧响度算静音
+    fade_seconds: 1.5         # 淡入/淡出最大测量窗口
+    chunk_seconds: 60.0       # 流式解码块(控制内存峰值)
+
+  # 音频切段(默认关闭: 整首作为一个单元)。切段是派生数据, 源文件不切割。
+  # 「声音的语义边界不一定等于静音边界」, 所以只适合音效合集/长素材。
+  segmentation:
+    enabled: false
+    strategy: silence
+    min_duration: 1.0         # 段最短时长, 更短的并入相邻段
+    min_silence_duration: 0.5
+    silence_threshold_db: -40.0
+    max_units: 200
+
+  # CLAP 零样本音频标签(可选: pip install -e ".[audio]"; 未装则只做 DSP)
+  # score 是余弦相似度, 不是概率; min_score 需按自己的素材实测调整。
+  clap:
+    enabled: true
+    model: laion/clap-htsat-unfused
+    device: auto              # auto -> mps 可用则 mps, 否则 cpu
+    top_k: 3
+    min_score: 0.10
+    max_seconds: 30.0         # 每段只取前 N 秒编码
+    store_embeddings: true    # 存向量, 支持 search --audio-text
+    # 标签名 -> 提示词(可改, 中英混排命中更稳)。命中后写入 unit_tags(source='clap')
+    labels:
+      背景音乐: background music soundtrack
+      音效: sound effect impact
+      环境音: ambient environment noise
+      人声: human voice speaking
+      旁白: narration voiceover
+      快节奏: fast tempo energetic rhythm
+      慢速: slow calm tempo
+      温馨: warm gentle cozy music
+      紧张: tense suspenseful dramatic music
+      悲伤: sad melancholic music
+      欢快: happy upbeat cheerful music
+      压抑: dark oppressive heavy music
+      神秘: mysterious ambient music
+      浪漫: romantic soft music
+      宁静: quiet peaceful calm ambience
+      热闹: lively crowded busy ambience
+      孤独: lonely sparse music
+      恐怖: horror eerie scary sound
+      影视配乐: cinematic orchestral film score 电影配乐
+      电子乐: electronic synth beat 电子音乐
+      摇滚: rock guitar drums 摇滚乐
+      钢琴: solo piano melody 钢琴独奏
+      弦乐: string ensemble 弦乐
+      鼓点: drum loop percussion 鼓点节拍
+      雨声: rain falling 下雨的声音
+      风声: wind blowing 刮风的声音
+      海浪: ocean waves 海浪拍岸
+      鸟鸣: birds chirping 鸟叫声
+      城市噪音: city traffic street noise 城市街道噪音
+      机械声: machine engine mechanical sound 机器运转声
+      掌声: applause clapping crowd 掌声
+      脚步声: footsteps walking 走路脚步声
+      关门声: door closing slam 关门声
+      提示音: notification beep alert 电子提示音
+      爆炸: explosion blast 爆炸声
+      汽车驶过: car passing by 汽车驶过
+      人群: crowd chatter people talking 人群说话声
+    # 标签 -> 单元的 audio 分类(music/sfx/speech/ambience)
+    type_labels:
+      背景音乐: music
+      环境音: ambience
+      音效: sfx
+      人声: speech
+      旁白: speech
+
+# 图片: 语义沿用 Qwen2.5-VL, 图中文字用 macOS Vision OCR(与描述分开存并进检索)
+image:
+  ocr: true
+  ocr_max_side: 1600          # OCR 前缩到长边该像素
 
 # 语义分类
 semantic:
@@ -52,6 +134,7 @@ semantic:
 tagging:
   face: 0.35                  # 打斗判定(人脸检测已移除, 保留)
   subtitle_text: 0.03         # 底部 1/3 边缘密度 -> 有字幕
+  image_text: 0.05            # 整图边缘密度 -> 图片带文字(海报/截图)
   action: 2.5                 # 平均帧差 -> 运动
   fight: 8.0                  # 人物 + 平均帧差 -> 打斗
   bw_action: 4.0              # 黑白片"运动"阈值

@@ -4,7 +4,7 @@ from semantic_video.detection import (
     _video_duration_seconds,
     merge_short_scenes,
 )
-from semantic_video.models import Scene
+from semantic_video.models import MediaUnit
 
 
 class _FakeVideo:
@@ -29,15 +29,15 @@ def test_video_duration_fallback():
 
 
 def _sc(i, s, e):
-    return Scene(index=i, start=s, end=e)
+    return MediaUnit(index=i, start_time=s, end_time=e)
 
 
 def test_merge_short_into_previous():
     scenes = [_sc(0, 0, 5), _sc(1, 5, 5.2), _sc(2, 5.2, 10)]
     out = merge_short_scenes(scenes, 0.5)
     assert len(out) == 2
-    assert out[0].start == 0 and out[0].end == 5.2
-    assert out[1].start == 5.2 and out[1].end == 10
+    assert out[0].start_time == 0 and out[0].end_time == 5.2
+    assert out[1].start_time == 5.2 and out[1].end_time == 10
     assert [s.index for s in out] == [0, 1]
 
 
@@ -49,7 +49,7 @@ def test_no_merge_when_all_long():
 def test_single_short_kept():
     out = merge_short_scenes([_sc(0, 0, 0.1)], 0.5)
     assert len(out) == 1
-    assert out[0].start == 0
+    assert out[0].start_time == 0
 
 
 def test_empty():

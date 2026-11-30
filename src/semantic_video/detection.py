@@ -12,7 +12,7 @@ from scenedetect.common import FrameTimecode
 from scenedetect.video_stream import VideoStream
 
 from .config import DetectionConfig
-from .models import Scene
+from .models import MediaUnit
 
 log = logging.getLogger(__name__)
 
@@ -231,7 +231,7 @@ def _video_duration_seconds(video: Any) -> float:
         return 0.0
 
 
-def detect_scenes(path: str, dcfg: DetectionConfig, show_progress: bool = False) -> list[Scene]:
+def detect_scenes(path: str, dcfg: DetectionConfig, show_progress: bool = False) -> list[MediaUnit]:
     """返回视频的场景边界列表(单位秒)。"""
     from scenedetect import SceneManager
 
@@ -254,13 +254,15 @@ def detect_scenes(path: str, dcfg: DetectionConfig, show_progress: bool = False)
 
     if not raw:
         # 未检测到切点: 整段视频作为一个场景
-        return merge_short_scenes([Scene(index=0, start=0.0, end=duration)], dcfg.min_duration)
+        return merge_short_scenes(
+            [MediaUnit(index=0, start_time=0.0, end_time=duration)], dcfg.min_duration
+        )
 
     scenes = [
-        Scene(
+        MediaUnit(
             index=i,
-            start=start.get_seconds(),
-            end=end.get_seconds(),
+            start_time=start.get_seconds(),
+            end_time=end.get_seconds(),
             frame_start=start.get_frames(),
             frame_end=end.get_frames(),
         )
@@ -269,17 +271,17 @@ def detect_scenes(path: str, dcfg: DetectionConfig, show_progress: bool = False)
     return merge_short_scenes(scenes, dcfg.min_duration)
 
 
-def merge_short_scenes(scenes: list[Scene], min_duration: float) -> list[Scene]:
+def merge_short_scenes(scenes: list[MediaUnit], min_duration: float) -> list[MediaUnit]:
     """把时长小于 ``min_duration`` 的场景并入前一个场景(去闪帧/碎片)。"""
     if not scenes:
         return scenes
-    merged: list[Scene] = []
+    merged: list[MediaUnit] = []
     for sc in scenes:
-        if not merged or sc.duration >= min_duration:
+        if not merged or (sc.duration or 0.0) >= min_duration:
             merged.append(sc)
         else:
             prev = merged[-1]
-            prev.end = sc.end
+            prev.end_time = sc.end_time
             prev.frame_end = sc.frame_end
     for i, sc in enumerate(merged):
         sc.index = i

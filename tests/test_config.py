@@ -36,3 +36,30 @@ def test_from_file_yaml(tmp_path):
     p.write_text("database:\n  path: /tmp/foo.db\n")
     c = Config.from_file(str(p))
     assert c.database.path == "/tmp/foo.db"
+
+
+def test_nested_sections():
+    c = Config.from_dict(
+        {
+            "audio": {
+                "segmentation": {"enabled": True, "min_duration": 2.0},
+                "clap": {"top_k": 5, "labels": {"雨声": "rain"}},
+                "dsp": {"n_fft": 1024},
+            },
+            "image": {"ocr": False, "ocr_max_side": 800},
+        }
+    )
+    assert c.audio.segmentation.enabled is True
+    assert c.audio.segmentation.min_duration == 2.0
+    assert c.audio.clap.top_k == 5
+    assert c.audio.clap.labels == {"雨声": "rain"}
+    assert c.audio.dsp.n_fft == 1024
+    assert c.image.ocr is False
+    assert c.image.ocr_max_side == 800
+    # 未覆盖的嵌套字段仍是默认值
+    assert c.audio.dsp.hop == 512
+
+
+def test_nested_sections_ignore_unknown():
+    c = Config.from_dict({"audio": {"dsp": {"nope": 1}, "nope": 2}})
+    assert c.audio.dsp.n_fft == 2048

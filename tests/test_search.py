@@ -1,15 +1,17 @@
 """中文词汇检索(重叠双字 + FTS5 + 同义词 + 单字兜底)测试。"""
 from semantic_video import search
 from semantic_video.db import Database
-from semantic_video.models import Scene, SceneFeatures, SceneResult, SceneTags, VideoInfo
+from semantic_video.models import (
+    AssetInfo, MediaUnit, UnitFeatures, UnitResult, UnitTags, tag_hits,
+)
 
 
 def _scene(db, vid, idx, start, end, tags, description=""):
-    return SceneResult(
-        scene=Scene(index=idx, start=start, end=end),
-        tags=SceneTags(shot_type="static", content="b_roll", audio="music", pace="normal"),
-        features=SceneFeatures(brightness=100.0),
-        content_tags=tags,
+    return UnitResult(
+        unit=MediaUnit(index=idx, start_time=start, end_time=end),
+        tags=UnitTags(shot_type="static", content="b_roll", audio="music", pace="normal"),
+        features=UnitFeatures(brightness=100.0),
+        hits=tag_hits(tags),
         description=description,
         description_source="vlm" if description else "",
         description_model="test-model" if description else "",
@@ -18,8 +20,8 @@ def _scene(db, vid, idx, start, end, tags, description=""):
 
 def _make_db(tmp_path):
     db = Database(str(tmp_path / "s.db"))
-    vid = db.upsert_video(VideoInfo(path="/v/a.mp4", name="a.mp4"))
-    db.replace_scenes(
+    vid = db.upsert_asset(AssetInfo(path="/v/a.mp4", name="a.mp4"))
+    db.replace_units(
         vid,
         [
             _scene(db, vid, 0, 0, 2, ["夜景", "孤独"], "夜晚森林里一个人独自散步"),
@@ -72,14 +74,14 @@ def test_split_query_single_char_falls_back_to_like():
 
 def test_search_chinese_phrase(tmp_path):
     db, _ = _make_db(tmp_path)
-    rows = db.search_scenes("孤独 夜晚")
+    rows = db.search_units("孤独 夜晚")
     assert [r["idx"] for r in rows] == [0]
     db.close()
 
 
 def test_search_single_char_like_fallback(tmp_path):
     db, _ = _make_db(tmp_path)
-    rows = db.search_scenes("雾")
+    rows = db.search_units("雾")
     assert [r["idx"] for r in rows] == [1]
     db.close()
 
@@ -87,57 +89,57 @@ def test_search_single_char_like_fallback(tmp_path):
 def test_search_partial_tag(tmp_path):
     # 「字幕」应能命中标签「有字幕」(标签名也切了双字入索引)
     db, _ = _make_db(tmp_path)
-    rows = db.search_scenes("字幕")
+    rows = db.search_units("字幕")
     assert [r["idx"] for r in rows] == [1]
     db.close()
 
 
 def test_search_ascii(tmp_path):
     db, _ = _make_db(tmp_path)
-    rows = db.search_scenes("snow")
+    rows = db.search_units("snow")
     assert [r["idx"] for r in rows] == [2]
     db.close()
 
 
 def test_search_synonym_matches(tmp_path):
     db, _ = _make_db(tmp_path)
-    rows = db.search_scenes("独自")
+    rows = db.search_units("独自")
     assert [r["idx"] for r in rows] == [0]
     db.close()
 
 
 def test_search_structured_filters(tmp_path):
     db, _ = _make_db(tmp_path)
-    rows = db.search_scenes(tag="人物")
+    rows = db.search_units(tag="人物")
     assert [r["idx"] for r in rows] == [2]
-    rows = db.search_scenes(min_duration=5.0)
+    rows = db.search_units(min_duration=5.0)
     assert [r["idx"] for r in rows] == [2]
-    rows = db.search_scenes(max_duration=3.0)
+    rows = db.search_units(max_duration=3.0)
     assert [r["idx"] for r in rows] == [0]
-    rows = db.search_scenes(shot_type="static", limit=2)
+    rows = db.search_units(shot_type="static", limit=2)
     assert len(rows) == 2
     db.close()
 
 
 def test_search_no_hit(tmp_path):
     db, _ = _make_db(tmp_path)
-    assert db.search_scenes("不存在的词") == []
+    assert db.search_units("不存在的词") == []
     db.close()
 
 
 def test_reindex_search(tmp_path):
     db, _ = _make_db(tmp_path)
-    db._conn.execute("DELETE FROM scenes_fts")
+    db._conn.execute("DELETE FROM units_fts")
     db._conn.commit()
-    assert db.search_scenes("森林") == []
+    assert db.search_units("森林") == []
     assert db.reindex_search() == 3
-    assert [r["idx"] for r in db.search_scenes("森林")] == [0]
+    assert [r["idx"] for r in db.search_units("森林")] == [0]
     db.close()
 
 
 def test_delete_video_clears_fts(tmp_path):
     db, vid = _make_db(tmp_path)
-    db.delete_video(vid)
-    left = db._conn.execute("SELECT COUNT(*) AS n FROM scenes_fts").fetchone()["n"]
+    db.delete_asset(vid)
+    left = db._conn.execute("SELECT COUNT(*) AS n FROM units_fts").fetchone()["n"]
     assert left == 0
     db.close()

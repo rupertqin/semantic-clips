@@ -11,7 +11,7 @@ from typing import Any
 
 from .config import SamplingConfig, SubshotConfig
 from .features import _frame_diff_mean, _read_at, is_grayscale
-from .models import Scene
+from .models import MediaUnit
 
 log = logging.getLogger(__name__)
 
@@ -45,16 +45,17 @@ def _merge_close(bounds: list[float], min_gap: float) -> list[float]:
 
 
 def _split_one(
-    cap: Any, scene: Scene, fps: float, scfg: SamplingConfig, subcfg: SubshotConfig
-) -> list[Scene]:
+    cap: Any, scene: MediaUnit, fps: float, scfg: SamplingConfig, subcfg: SubshotConfig
+) -> list[MediaUnit]:
     """切分单个镜头, 返回子镜头列表(时长 < min_length 的镜头原样返回)。"""
-    if scene.duration < subcfg.min_length:
+    if (scene.duration or 0.0) < subcfg.min_length:
         return [scene]
 
     times: list[float] = []
     frames = []
-    t = scene.start
-    while t < scene.end:
+    t = scene.start_time or 0.0
+    end = scene.end_time or 0.0
+    while t < end:
         f = _read_at(cap, t, fps, scene)
         if f is not None:
             times.append(t)
@@ -71,28 +72,28 @@ def _split_one(
     ]
     cuts = _split_times(fluxes, subcfg.flux_threshold)
 
-    bounds = [scene.start] + [times[c + 1] for c in cuts] + [scene.end]
+    bounds = [scene.start_time or 0.0] + [times[c + 1] for c in cuts] + [scene.end_time or 0.0]
     bounds = _merge_close(bounds, subcfg.min_sub_length)
 
-    out: list[Scene] = []
+    out: list[MediaUnit] = []
     for i in range(len(bounds) - 1):
         s, e = bounds[i], bounds[i + 1]
         if e - s > 1e-6:
-            out.append(Scene(index=0, start=s, end=e))
+            out.append(MediaUnit(index=0, start_time=s, end_time=e))
     return out
 
 
 def split_subshots(
     cap: Any,
-    scenes: list[Scene],
+    scenes: list[MediaUnit],
     fps: float,
     scfg: SamplingConfig,
     subcfg: SubshotConfig,
-) -> list[Scene]:
-    """把镜头列表按内容变化切分为子镜头, 返回重新编号的 Scene 列表。"""
+) -> list[MediaUnit]:
+    """把镜头列表按内容变化切分为子镜头, 返回重新编号的单元列表。"""
     if not subcfg.enabled:
         return scenes
-    out: list[Scene] = []
+    out: list[MediaUnit] = []
     for sc in scenes:
         out.extend(_split_one(cap, sc, fps, scfg, subcfg))
     for i, s in enumerate(out):

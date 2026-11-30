@@ -11,10 +11,10 @@ from __future__ import annotations
 from typing import Optional
 
 from .config import TagConfig
-from .models import SceneFeatures
+from .models import UnitFeatures
 
 
-def _lighting(feat: SceneFeatures, tcfg: TagConfig) -> Optional[str]:
+def _lighting(feat: UnitFeatures, tcfg: TagConfig) -> Optional[str]:
     """光线/时间: 明亮/昏暗/夜晚/黄昏。"""
     b = feat.brightness
     if b is None:
@@ -34,7 +34,7 @@ def _lighting(feat: SceneFeatures, tcfg: TagConfig) -> Optional[str]:
     return None
 
 
-def _tone(feat: SceneFeatures, tcfg: TagConfig) -> Optional[str]:
+def _tone(feat: UnitFeatures, tcfg: TagConfig) -> Optional[str]:
     """色调: 暖调/冷调(黑白片或中性则不标)。"""
     r = feat.mean_r
     bl = feat.mean_b
@@ -47,7 +47,7 @@ def _tone(feat: SceneFeatures, tcfg: TagConfig) -> Optional[str]:
     return None
 
 
-def _camera_move(feat: SceneFeatures, tcfg: TagConfig) -> Optional[str]:
+def _camera_move(feat: UnitFeatures, tcfg: TagConfig) -> Optional[str]:
     """运镜: 由光流方向统计判断 固定/推/拉/摇移/手持。"""
     mag = feat.flow_mag
     if mag is None:
@@ -65,7 +65,7 @@ def _camera_move(feat: SceneFeatures, tcfg: TagConfig) -> Optional[str]:
     return "手持"
 
 
-def _motion_tag(feat: SceneFeatures, tcfg: TagConfig) -> str:
+def _motion_tag(feat: UnitFeatures, tcfg: TagConfig) -> str:
     """动态(主体运动强度): 打斗/运动/静止。"""
     face = feat.face_ratio or 0.0
     motion = feat.motion or 0.0
@@ -77,7 +77,21 @@ def _motion_tag(feat: SceneFeatures, tcfg: TagConfig) -> str:
     return "静止"
 
 
-def derive_tags(feat: SceneFeatures, tcfg: TagConfig) -> list[str]:
+def derive_image_tags(feat: UnitFeatures, tcfg: TagConfig) -> list[str]:
+    """图片派生标签: 光线 + 色调 + 是否有大量文字(没有运镜/动态/字幕概念)。"""
+    tags: list[str] = []
+    light = _lighting(feat, tcfg)
+    if light:
+        tags.append(light)
+    tone = _tone(feat, tcfg)
+    if tone:
+        tags.append(tone)
+    if (feat.text_score or 0.0) >= tcfg.image_text:
+        tags.append("文字")
+    return tags
+
+
+def derive_tags(feat: UnitFeatures, tcfg: TagConfig) -> list[str]:
     """每个场景派生经典 CV 标签(字幕 + 光线 + 色调 + 运镜 + 动态)。"""
     tags: list[str] = []
 

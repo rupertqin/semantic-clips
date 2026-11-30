@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
 from typing import Any, Optional
 
 import yaml
@@ -46,13 +46,133 @@ class SamplingConfig:
 
 
 @dataclass
+class AudioDspConfig:
+    """音频 DSP 特征(纯 numpy, 不依赖 librosa)。
+
+    只产出可测量的 Technical Features; 语义标签不在这里产生(见 docs/adr/0002)。
+    """
+
+    sample_rate: int = 16000       # 解码采样率(16k 足够谱特征与 BPM)
+    n_fft: int = 2048
+    hop: int = 512
+    silence_db: float = -40.0      # 低于此帧响度算静音(用于静音占比/切段)
+    fade_seconds: float = 1.5      # 淡入/淡出最大测量窗口
+    chunk_seconds: float = 60.0    # 流式解码块大小(控制内存峰值)
+    # BPM 的先验(只用来解决「半速/倍速」歧义, 不改变测量值):
+    # 自相关在 2x/0.5x 周期上常有同等高的峰, 用对数正态先验挑更常见的那个。
+    tempo_prior_bpm: float = 120.0
+    tempo_prior_octaves: float = 0.5   # ±0.5 octave 的权重降至 e^-0.5(约 0.61)
+
+
+@dataclass
+class AudioSegmentConfig:
+    """音频切段(派生数据, 源文件不切)。
+
+    默认关闭: 整首音频作为一个单元。开启后按静音间隔切段, 适合音效合集;
+    注意「声音的语义边界不一定等于静音边界」, 所以这不是默认行为。
+    """
+
+    enabled: bool = False
+    strategy: str = "silence"      # 目前只实现 silence
+    min_duration: float = 1.0      # 段最短时长(更短的并入相邻段)
+    min_silence_duration: float = 0.5
+    silence_threshold_db: float = -40.0
+    max_units: int = 200           # 单文件最多切多少段(防止合集切出上千段)
+
+
+@dataclass
+class ClapConfig:
+    """CLAP 零样本音频标签(可选; 未装 torch/transformers 时自动跳过)。"""
+
+    enabled: bool = True
+    model: str = "laion/clap-htsat-unfused"
+    device: str = "auto"           # auto -> mps 可用则 mps, 否则 cpu
+    top_k: int = 3
+    # CLAP 输出的是余弦相似度, 不是概率; 阈值需按实际素材实测(不同曲库分布不同)。
+    min_score: float = 0.10
+    max_seconds: float = 30.0      # 每段只取前 N 秒编码(长 BGM 的语义通常一致)
+    store_embeddings: bool = True
+    labels: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CLAP_LABELS))
+    # 标签 -> 单元的 audio 分类(music/sfx/speech/ambience); 未命中保持 unknown
+    type_labels: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_CLAP_TYPES))
+
+
+DEFAULT_CLAP_TYPES: dict[str, str] = {
+    "背景音乐": "music",
+    "环境音": "ambience",
+    "音效": "sfx",
+    "人声": "speech",
+    "旁白": "speech",
+}
+
+
+DEFAULT_CLAP_LABELS: dict[str, str] = {
+    # 音频类型
+    "背景音乐": "background music soundtrack",
+    "音效": "sound effect impact",
+    "环境音": "ambient environment noise",
+    "人声": "human voice speaking",
+    "旁白": "narration voiceover",
+    # 节奏
+    "快节奏": "fast tempo energetic rhythm",
+    "慢速": "slow calm tempo",
+    # 情绪/氛围
+    "温馨": "warm gentle cozy music",
+    "紧张": "tense suspenseful dramatic music",
+    "悲伤": "sad melancholic music",
+    "欢快": "happy upbeat cheerful music",
+    "压抑": "dark oppressive heavy music",
+    "神秘": "mysterious ambient music",
+    "浪漫": "romantic soft music",
+    "宁静": "quiet peaceful calm ambience",
+    "热闹": "lively crowded busy ambience",
+    "孤独": "lonely sparse music",
+    "恐怖": "horror eerie scary sound",
+    # 音乐风格/乐器(中英混排: CLAP 对中文描述同样有效, 混排能兼顾两种叫法)
+    "影视配乐": "cinematic orchestral film score 电影配乐",
+    "电子乐": "electronic synth beat 电子音乐",
+    "摇滚": "rock guitar drums 摇滚乐",
+    "钢琴": "solo piano melody 钢琴独奏",
+    "弦乐": "string ensemble 弦乐",
+    "鼓点": "drum loop percussion 鼓点节拍",
+    # 常见实景音效
+    "雨声": "rain falling 下雨的声音",
+    "风声": "wind blowing 刮风的声音",
+    "海浪": "ocean waves 海浪拍岸",
+    "鸟鸣": "birds chirping 鸟叫声",
+    "城市噪音": "city traffic street noise 城市街道噪音",
+    "机械声": "machine engine mechanical sound 机器运转声",
+    "掌声": "applause clapping crowd 掌声",
+    "脚步声": "footsteps walking 走路脚步声",
+    "关门声": "door closing slam 关门声",
+    "提示音": "notification beep alert 电子提示音",
+    "爆炸": "explosion blast 爆炸声",
+    "汽车驶过": "car passing by 汽车驶过",
+    "人群": "crowd chatter people talking 人群说话声",
+}
+
+
+@dataclass
 class AudioConfig:
+    """音频分析总配置: 基础(视频音轨) + DSP + 切段 + CLAP。"""
+
     enabled: bool = True
     sample_rate: int = 16000
     window: float = 0.025
     hop: float = 0.010
     rms_silence: float = 0.01
     zcr_speech: float = 0.10
+    dsp: AudioDspConfig = field(default_factory=AudioDspConfig)
+    segmentation: AudioSegmentConfig = field(default_factory=AudioSegmentConfig)
+    clap: ClapConfig = field(default_factory=ClapConfig)
+
+
+@dataclass
+class ImageConfig:
+    """图片单元: 语义沿用 Qwen2.5-VL, 文字用 macOS Vision OCR。"""
+
+    ocr: bool = True               # 图中文字存 ocr_text 并进全文检索(与描述分开)
+    ocr_max_side: int = 1600       # OCR 前缩到长边该像素(大图更稳更快)
 
 
 @dataclass
@@ -82,6 +202,7 @@ class TagConfig:
 
     face: float = 0.35            # 人脸占比 -> 打斗判定(人脸检测已移除, 保留字段)
     subtitle_text: float = 0.03   # 底部 1/3 边缘密度 -> 有字幕
+    image_text: float = 0.05      # 整图边缘密度 -> 图片带文字(海报/截图)
     action: float = 2.5           # 平均帧差 -> 运动
     fight: float = 8.0            # 人物 + 平均帧差 -> 打斗
     bw_action: float = 4.0        # 黑白片"运动"阈值
@@ -215,6 +336,7 @@ class Config:
     tagging: TagConfig = field(default_factory=TagConfig)
     subshot: SubshotConfig = field(default_factory=SubshotConfig)
     caption: CaptionConfig = field(default_factory=CaptionConfig)
+    image: ImageConfig = field(default_factory=ImageConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
     ocr: OcrConfig = field(default_factory=OcrConfig)
     ads: AdsConfig = field(default_factory=AdsConfig)
@@ -236,15 +358,26 @@ class Config:
         cfg = cls()
         for section_name in (
             "detection", "sampling", "audio", "semantic", "tagging",
-            "subshot", "caption", "search", "ocr", "ads", "output", "database",
+            "subshot", "caption", "image", "search", "ocr", "ads",
+            "output", "database",
         ):
             section = getattr(cfg, section_name)
             raw = data.get(section_name)
             if not isinstance(raw, dict):
                 continue
-            for key, value in raw.items():
-                if hasattr(section, key):
-                    setattr(section, key, value)
+            _apply_section(section, raw)
         if data.get("jobs") is not None:
             cfg.jobs = int(data["jobs"])
         return cfg
+
+
+def _apply_section(section: Any, raw: dict[str, Any]) -> None:
+    """把 YAML 段写进 dataclass; 嵌套段(audio.dsp 等)递归进入子 dataclass。"""
+    for key, value in raw.items():
+        if not hasattr(section, key):
+            continue
+        current = getattr(section, key)
+        if is_dataclass(current) and isinstance(value, dict):
+            _apply_section(current, value)
+        else:
+            setattr(section, key, value)

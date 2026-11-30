@@ -1,49 +1,75 @@
-"""数据模型: 视频信息、场景、特征、语义标签、场景结果。"""
+"""数据模型: 媒体资产、语义单元、技术特征与语义标签。
+
+命名约定(见 GLOSSARY.md):
+- **Asset**: 一个原始媒体文件(视频/音频/图片), 按路径唯一, 永不移动/复制。
+- **Media Unit**: 参与语义分析与检索的对象(视频镜头 / 音频整首或切段 / 图片),
+  只记录源文件上的时间范围, 不落盘。
+"""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
+# 媒体类型
+KIND_VIDEO = "video"
+KIND_AUDIO = "audio"
+KIND_IMAGE = "image"
+KINDS = (KIND_VIDEO, KIND_AUDIO, KIND_IMAGE)
+KIND_LABELS = {KIND_VIDEO: "视频", KIND_AUDIO: "音频", KIND_IMAGE: "图片"}
+
 
 @dataclass
-class VideoInfo:
-    """源视频的静态信息(只读, 不移动文件)。"""
+class AssetInfo:
+    """原始媒体文件的静态信息(只读, 不移动文件)。"""
 
     path: str
     name: str
+    kind: str = KIND_VIDEO
     width: int = 0
     height: int = 0
     fps: float = 0.0
     total_frames: int = 0
-    duration: float = 0.0
+    duration: Optional[float] = None
     has_audio: bool = False
+    mime: str = ""
+    size_bytes: int = 0
+    bitrate: Optional[int] = None
+    sample_rate: Optional[int] = None
+    channels: Optional[int] = None
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 @dataclass
-class Scene:
-    """一个连续场景, [start, end) 单位秒。"""
+class MediaUnit:
+    """一个语义单元。
+
+    视频/音频切片用 ``[start_time, end_time)`` 表达, 单位秒;
+    图片没有时间轴, 两个字段都是 ``None``(不用 0 伪装)。
+    """
 
     index: int
-    start: float
-    end: float
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
     frame_start: int = 0
     frame_end: int = 0
 
     @property
-    def duration(self) -> float:
-        return self.end - self.start
+    def duration(self) -> Optional[float]:
+        if self.start_time is None or self.end_time is None:
+            return None
+        return self.end_time - self.start_time
 
 
 @dataclass
-class SceneTags:
-    """场景语义标签(机器可读分类)。"""
+class UnitTags:
+    """单元的分类标签(机器可读分类)。"""
 
     shot_type: str = "unknown"      # static | smooth | dynamic
     content: str = "unknown"        # talking_head | title_card | text_overlay | b_roll
-    audio: str = "unknown"          # speech | music | silence | mixed | no_audio
+    audio: str = "unknown"          # speech | music | sfx | ambience | silence | mixed | no_audio
     pace: str = "unknown"           # fast_cut | normal | slow | long_take
     suggested_use: str = "一般素材"   # 面向剪辑师的使用建议
 
@@ -52,8 +78,13 @@ class SceneTags:
 
 
 @dataclass
-class SceneFeatures:
-    """场景的数值特征(检索/标签判定用)。"""
+class UnitFeatures:
+    """单元的技术特征(可测量、可验证; 检索/标签判定用)。
+
+    视觉特征对图片同样适用(图片按单帧计算, 运动/光流为 0)。
+    音频特征来自 :mod:`semantic_video.audio` 的 DSP。
+    ``extra`` 存放类型相关的补充数值(写入 ``features_json``)。
+    """
 
     brightness: Optional[float] = None
     saturation: Optional[float] = None
@@ -69,47 +100,88 @@ class SceneFeatures:
     mean_r: Optional[float] = None
     mean_g: Optional[float] = None
     mean_b: Optional[float] = None
+    # 音频 DSP
     rms: Optional[float] = None
     zcr: Optional[float] = None
     speech_ratio: Optional[float] = None
     music_ratio: Optional[float] = None
     silence_ratio: Optional[float] = None
+    bpm: Optional[float] = None
+    loudness_db: Optional[float] = None
+    peak_db: Optional[float] = None
+    spectral_centroid: Optional[float] = None
+    spectral_flatness: Optional[float] = None
+    spectral_rolloff: Optional[float] = None
+    onset_rate: Optional[float] = None
+    fade_in: Optional[float] = None
+    fade_out: Optional[float] = None
+    extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, value in asdict(self).items():
+            if key == "extra":
+                continue
             out[key] = round(value, 4) if isinstance(value, float) else value
+        out.update(self.extra)
         return out
 
 
 @dataclass
-class SceneResult:
-    """一个场景的完整结果: 边界 + 分类标签 + 内容标签 + 特征 + 描述 + (可选)切片路径。"""
+class TagHit:
+    """一条标签命中: 名称 + 来源 + 模型分数(不是概率)。"""
 
-    scene: Scene
-    tags: SceneTags
-    features: SceneFeatures
-    content_tags: list[str] = field(default_factory=list)  # 入库到 tags/scene_tags
-    # 每个内容标签的来源: cv | vlm; 缺省 "auto"。source='user' 只由人工标注写入。
-    tag_sources: dict[str, str] = field(default_factory=dict)
+    name: str
+    source: str = "auto"          # user | vlm | clap | dsp | ocr | cv | auto
+    score: Optional[float] = None      # 模型原始分数(CLAP 余弦等)
+    confidence: Optional[float] = None  # 0~1 判定置信度(事件判定用)
+    model_name: str = ""
+    model_version: str = ""
+    status: str = "detected"
+
+
+def tag_hits(names: list[str], source: str = "auto", **kwargs: Any) -> list[TagHit]:
+    """把标签名列表转成 ``TagHit`` 列表(同一来源/模型)。"""
+    return [TagHit(name=n, source=source, **kwargs) for n in names if n]
+
+
+@dataclass
+class UnitResult:
+    """一个单元的完整结果: 范围 + 分类标签 + 技术特征 + 标签命中 + 描述 + OCR。"""
+
+    unit: MediaUnit
+    tags: UnitTags
+    features: UnitFeatures
+    hits: list[TagHit] = field(default_factory=list)
     clip_path: Optional[str] = None
-    description: str = ""            # 结构化描述(Qwen2.5-VL, 可选)
-    description_source: str = ""     # cv | vlm | user
+    description: str = ""            # 结构化描述(VLM / CLAP+DSP 模板, 可选)
+    description_source: str = ""     # dsp | clap | vlm | user
     description_model: str = ""      # 生成描述用的模型名
+    ocr_text: str = ""               # 图中文字(图片/关键帧), 与描述分开存
+
+    @property
+    def content_tags(self) -> list[str]:
+        return [h.name for h in self.hits]
+
+    @property
+    def tag_sources(self) -> dict[str, str]:
+        return {h.name: h.source for h in self.hits}
 
     def to_dict(self) -> dict[str, Any]:
+        d = self.unit
         return {
-            "index": self.scene.index,
-            "start": round(self.scene.start, 3),
-            "end": round(self.scene.end, 3),
-            "duration": round(self.scene.duration, 3),
-            "frame_start": self.scene.frame_start,
-            "frame_end": self.scene.frame_end,
+            "index": d.index,
+            "start": round(d.start_time, 3) if d.start_time is not None else None,
+            "end": round(d.end_time, 3) if d.end_time is not None else None,
+            "duration": round(d.duration, 3) if d.duration is not None else None,
+            "frame_start": d.frame_start,
+            "frame_end": d.frame_end,
             "tags": self.tags.to_dict(),
-            "content_tags": list(self.content_tags),
+            "content_tags": self.content_tags,
             "features": self.features.to_dict(),
             "clip": self.clip_path,
             "description": self.description,
             "description_source": self.description_source,
             "description_model": self.description_model,
+            "ocr_text": self.ocr_text,
         }

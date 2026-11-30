@@ -1,11 +1,11 @@
-"""语义判定: 由数值特征推导场景语义标签与剪辑建议。"""
+"""语义判定: 由数值特征推导单元语义标签与剪辑建议。"""
 from __future__ import annotations
 
 from .config import SemanticConfig
-from .models import Scene, SceneFeatures, SceneTags
+from .models import MediaUnit, UnitFeatures, UnitTags
 
 
-def _suggest(tags: SceneTags) -> str:
+def _suggest(tags: UnitTags) -> str:
     if tags.content == "talking_head":
         return "口播/访谈片段" if tags.audio == "speech" else "人物镜头"
     if tags.content == "title_card":
@@ -22,13 +22,13 @@ def _suggest(tags: SceneTags) -> str:
 
 
 def classify(
-    scene: Scene,
-    feat: SceneFeatures,
+    scene: MediaUnit,
+    feat: UnitFeatures,
     scfg: SemanticConfig,
     audio_available: bool = True,
-) -> SceneTags:
+) -> UnitTags:
     """把特征映射为语义标签。"""
-    tags = SceneTags()
+    tags = UnitTags()
 
     # 黑白片颗粒会让运动/文字偏大, 用更高的覆盖阈值
     bw = bool(feat.is_bw)
@@ -73,7 +73,7 @@ def classify(
         tags.audio = "mixed"
 
     # 节奏
-    d = scene.duration
+    d = scene.duration or 0.0
     if d < scfg.pace_fast:
         tags.pace = "fast_cut"
     elif d < scfg.pace_slow:

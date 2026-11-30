@@ -1,8 +1,9 @@
 """Release 3: 缩略图回填 + 静态 HTML 素材页(零依赖, 单文件, 直接双击打开)。
 
-- 缩略图按需生成(取切片中点帧, 缩到 320px 宽), 路径写回 ``scenes.thumbnail_path``;
-- 素材页内联 CSS/JS, 客户端筛选(关键词/标签/视频/是否广告), 点卡片用
-  ``file:///...#t=秒`` 在本地播放器里跳到该时间点。
+- 缩略图按需生成: 视频取切片中点帧、图片直接缩放、音频画真实波形,
+  路径写回 ``units.thumbnail_path``;
+- 素材页内联 CSS/JS, 客户端筛选(关键词/标签/资产/是否广告), 视频用
+  ``file:///...#t=秒`` 跳到该时间点, 音频可直接试听。
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import cv2
 
 from .config import Config
 from .db import Database
+from .models import KIND_AUDIO, KIND_IMAGE, KIND_VIDEO
 
 log = logging.getLogger(__name__)
 
@@ -27,8 +29,8 @@ def thumb_dir(cfg: Config) -> str:
     return os.path.join(cfg.output.dir, "thumbs")
 
 
-def _thumb_path(cfg: Config, scene_id: int) -> str:
-    return os.path.join(thumb_dir(cfg), f"{scene_id:06d}.jpg")
+def _thumb_path(cfg: Config, unit_id: int, ext: str = "jpg") -> str:
+    return os.path.join(thumb_dir(cfg), f"{unit_id:06d}.{ext}")
 
 
 def grab_frame(cap: Any, t: float, width: int = THUMB_WIDTH) -> Optional[Any]:
@@ -48,47 +50,79 @@ def grab_frame(cap: Any, t: float, width: int = THUMB_WIDTH) -> Optional[Any]:
     return frame
 
 
+def _save_scaled(src_path: str, dst: str, width: int) -> bool:
+    """图片直接读入(单帧, 按 EXIF 摆正)并缩放保存。"""
+    from .media import read_image
+
+    img = read_image(src_path)
+    if img is None:
+        return False
+    h, w = img.shape[:2]
+    if w > width:
+        scale = width / float(w)
+        img = cv2.resize(img, (width, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    return bool(cv2.imwrite(dst, img, [int(cv2.IMWRITE_JPEG_QUALITY), 82]))
+
+
 def generate_thumbnails(
     db: Database,
     cfg: Config,
-    video_id: Optional[int] = None,
+    asset_id: Optional[int] = None,
     force: bool = False,
     width: int = THUMB_WIDTH,
 ) -> int:
-    """给缺缩略图的切片补图; 返回新生成的张数。"""
+    """给缺缩略图的单元补图(视频取中点帧/图片缩放/音频波形); 返回新生成的张数。"""
+    from . import audio as audiomod
+
     os.makedirs(thumb_dir(cfg), exist_ok=True)
-    sql = "SELECT id, video_id, start, end, thumbnail_path FROM scenes"
+    sql = """SELECT u.id, u.asset_id, u.idx, u.start_time, u.end_time, u.thumbnail_path,
+                    a.kind, a.path AS asset_path
+               FROM units u JOIN assets a ON a.id = u.asset_id"""
     params: list[Any] = []
-    if video_id is not None:
-        sql += " WHERE video_id = ?"
-        params.append(int(video_id))
-    sql += " ORDER BY video_id, idx"
+    if asset_id is not None:
+        sql += " WHERE u.asset_id = ?"
+        params.append(int(asset_id))
+    sql += " ORDER BY u.asset_id, u.idx"
     rows = [dict(r) for r in db.conn.execute(sql, params)]
 
     made = 0
-    current_video: Optional[int] = None
+    current_asset: Optional[int] = None
     cap = None
     try:
         for row in rows:
-            dst = _thumb_path(cfg, int(row["id"]))
+            kind = row.get("kind") or KIND_VIDEO
+            # 波形用 PNG(线条+底色无损), 视频帧/图片用 JPEG(体积小)
+            dst = _thumb_path(cfg, int(row["id"]), "png" if kind == KIND_AUDIO else "jpg")
             if not force and row["thumbnail_path"] and os.path.exists(row["thumbnail_path"]):
                 continue
-            if current_video != int(row["video_id"]):
-                if cap is not None:
-                    cap.release()
-                video = db.get_video(int(row["video_id"]))
-                cap = cv2.VideoCapture(video["path"]) if video else None
-                current_video = int(row["video_id"])
-            if cap is None or not cap.isOpened():
-                log.warning("打不开视频, 跳过缩略图: video_id=%s", row["video_id"])
+            ok = False
+            if kind == KIND_IMAGE:
+                ok = _save_scaled(row["asset_path"], dst, width)
+            elif kind == KIND_AUDIO:
+                ok = audiomod.waveform_thumbnail(
+                    row["asset_path"], dst,
+                    start=row["start_time"], end=row["end_time"],
+                    width=width, height=max(90, int(width * 0.4)),
+                )
+            else:
+                if current_asset != int(row["asset_id"]):
+                    if cap is not None:
+                        cap.release()
+                    cap = cv2.VideoCapture(row["asset_path"])
+                    current_asset = int(row["asset_id"])
+                if cap is not None and cap.isOpened():
+                    mid = ((row["start_time"] or 0.0) + (row["end_time"] or 0.0)) / 2.0
+                    frame = grab_frame(cap, mid, width=width)
+                    ok = frame is not None and bool(
+                        cv2.imwrite(dst, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                    )
+                else:
+                    log.warning("打不开视频, 跳过缩略图: asset_id=%s", row["asset_id"])
+            if not ok:
                 continue
-            mid = (float(row["start"]) + float(row["end"])) / 2.0
-            frame = grab_frame(cap, mid, width=width)
-            if frame is None:
-                continue
-            if not cv2.imwrite(dst, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82]):
-                continue
-            db.conn.execute("UPDATE scenes SET thumbnail_path = ? WHERE id = ?", (dst, row["id"]))
+            db.conn.execute(
+                "UPDATE units SET thumbnail_path = ? WHERE id = ?", (dst, row["id"])
+            )
             made += 1
             if made % 200 == 0:
                 db.commit()
@@ -100,8 +134,9 @@ def generate_thumbnails(
     return made
 
 
-def _file_url(path: str, t: float) -> str:
-    return f"file://{urllib.parse.quote(os.path.abspath(path))}#t={max(0.0, t):.2f}"
+def _file_url(path: str, t: Optional[float] = None) -> str:
+    base = f"file://{urllib.parse.quote(os.path.abspath(path))}"
+    return f"{base}#t={max(0.0, t):.2f}" if t is not None else base
 
 
 def _fmt_time(seconds: float) -> str:
@@ -110,23 +145,25 @@ def _fmt_time(seconds: float) -> str:
 
 
 def _load_rows(db: Database) -> list[dict[str, Any]]:
-    from .events import ad_scene_ids
+    from .events import ad_unit_ids
 
     rows = []
     for r in db.conn.execute(
-        """SELECT s.id, s.idx, s.start, s.end, s.duration, s.shot_type, s.content,
-                  s.description, s.thumbnail_path, s.clip_path,
-                  v.id AS video_id, v.name AS video_name, v.path AS video_path,
+        """SELECT s.id, s.idx, s.start_time, s.end_time, s.duration,
+                  s.shot_type, s.content, s.description, s.ocr_text,
+                  s.thumbnail_path, s.clip_path,
+                  a.id AS asset_id, a.name AS asset_name, a.path AS asset_path,
+                  a.kind AS kind,
                   (SELECT GROUP_CONCAT(t.name, ',')
-                     FROM scene_tags st JOIN tags t ON t.id = st.tag_id
-                    WHERE st.scene_id = s.id) AS tags
-             FROM scenes s JOIN videos v ON v.id = s.video_id
-            ORDER BY v.id, s.idx"""
+                     FROM unit_tags ut JOIN tags t ON t.id = ut.tag_id
+                    WHERE ut.unit_id = s.id) AS tags
+             FROM units s JOIN assets a ON a.id = s.asset_id
+            ORDER BY a.id, s.idx"""
     ):
         d = dict(r)
         d["tags"] = sorted(t for t in (d.get("tags") or "").split(",") if t)
         rows.append(d)
-    ads = ad_scene_ids(db)
+    ads = ad_unit_ids(db)
     for r in rows:
         r["is_ad"] = int(r["id"]) in ads
     return rows
@@ -193,7 +230,7 @@ a.play:hover {{ text-decoration: underline; }}
   <div class="stats" id="stats"></div>
   <div class="toolbar">
     <input type="search" id="q" placeholder="搜索描述 / 标签…">
-    <select id="video"><option value="">全部视频</option></select>
+    <select id="video"><option value="">全部资产</option></select>
     <label class="toggle"><input type="checkbox" id="hideAds"> 隐藏广告切片</label>
     <label class="toggle"><input type="checkbox" id="onlyThumb"> 只看有缩略图</label>
   </div>
@@ -213,9 +250,10 @@ const hideAds = document.getElementById('hideAds');
 const onlyThumb = document.getElementById('onlyThumb');
 const empty = document.getElementById('empty');
 const activeTags = new Set();
+const KIND_LABEL = {{video: '视频', audio: '音频', image: '图片'}};
 
-const videos = [...new Set(DATA.map(d => d.video_name))];
-for (const v of videos) {{
+const assets = [...new Set(DATA.map(d => d.asset_name))];
+for (const v of assets) {{
   const o = document.createElement('option'); o.value = v; o.textContent = v;
   videoSel.appendChild(o);
 }}
@@ -234,11 +272,11 @@ Object.entries(allTags).sort((a, b) => b[1] - a[1]).slice(0, 40).forEach(([t, n]
 function match(d) {{
   if (hideAds.checked && d.is_ad) return false;
   if (onlyThumb.checked && !d.thumb) return false;
-  if (videoSel.value && d.video_name !== videoSel.value) return false;
+  if (videoSel.value && d.asset_name !== videoSel.value) return false;
   for (const t of activeTags) if (!d.tags.includes(t)) return false;
   const kw = q.value.trim().toLowerCase();
   if (kw) {{
-    const hay = (d.description + ' ' + d.tags.join(' ') + ' ' + d.video_name).toLowerCase();
+    const hay = (d.description + ' ' + d.ocr + ' ' + d.tags.join(' ') + ' ' + d.asset_name).toLowerCase();
     if (!hay.includes(kw)) return false;
   }}
   return true;
@@ -251,8 +289,8 @@ function esc(s) {{
 function render() {{
   const rows = DATA.filter(match);
   document.getElementById('stats').textContent =
-    `显示 ${{rows.length}} / ${{DATA.length}} 个切片 · ${{videos.length}} 个视频 · ` +
-    `广告切片 ${{DATA.filter(d => d.is_ad).length}}`;
+    `显示 ${{rows.length}} / ${{DATA.length}} 个单元 · ${{assets.length}} 个资产 · ` +
+    `广告单元 ${{DATA.filter(d => d.is_ad).length}}`;
   empty.style.display = rows.length ? 'none' : 'block';
   grid.innerHTML = rows.map(d => `
     <article class="card ${{d.is_ad ? 'ad' : ''}}">
@@ -260,13 +298,17 @@ function render() {{
         ${{d.thumb ? `<img loading="lazy" src="${{esc(d.thumb)}}" alt="">`
                    : `<div class="none">无缩略图</div>`}}
         <span class="badge">${{d.time}}</span>
+        ${{(d.kind === 'audio' && d.duration) ? `<span class="badge">${{d.duration.toFixed(1)}}s</span>` : ''}}
         ${{d.is_ad ? '<span class="badge ad">广告</span>' : ''}}
       </div>
       <div class="body">
-        <div class="meta"><span>${{esc(d.video_name)}}</span><span>#${{d.idx}}</span></div>
-        <div class="desc">${{esc(d.description || '(无描述)')}}</div>
+        <div class="meta"><span>${{esc(d.asset_name)}}</span><span>${{KIND_LABEL[d.kind] || d.kind}} #${{d.idx}}</span></div>
+        <div class="desc">${{esc(d.description || d.ocr || '(无描述)')}}</div>
+        ${{d.kind === 'audio'
+            ? `<audio controls preload="none" src="${{esc(d.play)}}" style="width:100%"></audio>`
+            : ''}}
         <div class="tags">${{d.tags.slice(0, 8).map(t => `<span class="tag">${{esc(t)}}</span>`).join('')}}</div>
-        <a class="play" href="${{esc(d.play)}}" target="_blank" rel="noopener">跳到源视频 ${{d.time}}</a>
+        <a class="play" href="${{esc(d.play)}}" target="_blank" rel="noopener">${{d.kind === 'video' ? '跳到源视频 ' + d.time : '打开源文件'}}</a>
       </div>
     </article>`).join('');
 }}
@@ -295,24 +337,37 @@ def build_gallery(
 
     payload = []
     for row in _load_rows(db):
+        kind = row.get("kind") or KIND_VIDEO
         thumb = row.get("thumbnail_path") or ""
         if thumb and os.path.exists(thumb):
             rel = os.path.relpath(thumb, base)
             thumb = rel.replace(os.sep, "/")
+        elif kind == KIND_IMAGE and row.get("asset_path"):
+            # 图片本身就是缩略图, 没生成缩略图时直接引用源文件
+            thumb = os.path.relpath(row["asset_path"], base).replace(os.sep, "/")
         else:
             thumb = ""
+        start = row.get("start_time")
+        end = row.get("end_time")
+        if start is None or end is None:
+            time_label = "—"
+        else:
+            time_label = f"{_fmt_time(float(start))}-{_fmt_time(float(end))}"
+        play_time = float(start) if (kind == KIND_VIDEO and start is not None) else None
         payload.append(
             {
                 "id": int(row["id"]),
                 "idx": int(row["idx"]),
-                "video_name": row["video_name"],
-                "time": f'{_fmt_time(float(row["start"]))}-{_fmt_time(float(row["end"]))}',
-                "duration": round(float(row["duration"]), 2),
+                "kind": kind,
+                "asset_name": row["asset_name"],
+                "time": time_label,
+                "duration": round(float(row["duration"]), 2) if row.get("duration") is not None else None,
                 "description": (row.get("description") or "").replace("\n", " / "),
+                "ocr": (row.get("ocr_text") or "").replace("\n", " "),
                 "tags": row["tags"],
                 "thumb": thumb,
                 "is_ad": bool(row["is_ad"]),
-                "play": _file_url(row["video_path"], float(row["start"])),
+                "play": _file_url(row["asset_path"], play_time),
             }
         )
 

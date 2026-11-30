@@ -1,5 +1,5 @@
 from semantic_video.config import TagConfig
-from semantic_video.models import SceneFeatures
+from semantic_video.models import UnitFeatures
 from semantic_video.tags import (
     _camera_move,
     _lighting,
@@ -10,7 +10,7 @@ from semantic_video.tags import (
 
 
 def _feat(**kw):
-    f = SceneFeatures()
+    f = UnitFeatures()
     for k, v in kw.items():
         setattr(f, k, v)
     return f

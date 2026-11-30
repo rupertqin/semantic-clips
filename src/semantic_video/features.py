@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 import shutil
 import subprocess
@@ -11,12 +12,12 @@ import cv2
 import numpy as np
 
 from .config import AudioConfig, SamplingConfig
-from .models import Scene, SceneFeatures, VideoInfo
+from .models import KIND_VIDEO, AssetInfo, MediaUnit, UnitFeatures
 
 log = logging.getLogger(__name__)
 
 
-def probe_video(path: str) -> tuple[VideoInfo, cv2.VideoCapture]:
+def probe_video(path: str) -> tuple[AssetInfo, cv2.VideoCapture]:
     """打开视频并读取静态信息。"""
     # 先分辨「路径不存在」和「解码打不开」: 前者多半是特殊字符(& 空格 括号 全角标点)
     # 在复制/粘贴途中被 shell 或剪贴板吃掉, 报错时要说清楚, 否则会误以为是编码问题。
@@ -37,14 +38,17 @@ def probe_video(path: str) -> tuple[VideoInfo, cv2.VideoCapture]:
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     duration = (total / fps) if fps else 0.0
-    info = VideoInfo(
+    info = AssetInfo(
         path=path,
         name=os.path.basename(path),
+        kind=KIND_VIDEO,
         width=width,
         height=height,
         fps=fps,
         total_frames=total,
         duration=duration,
+        mime=mimetypes.guess_type(path)[0] or "",
+        size_bytes=os.path.getsize(path),
     )
     return info, cap
 
@@ -88,9 +92,9 @@ def _edge_ratio(gray: np.ndarray) -> float:
     return float((edges > 0).mean())
 
 
-def _read_at(cap: cv2.VideoCapture, t: float, fps: float, scene: Scene) -> Optional[np.ndarray]:
-    """读取 t 时刻的帧, 帧号严格落在场景内, 越界返回 None。"""
-    last_fno = max(0, int(round(scene.end * fps)) - 1)
+def _read_at(cap: cv2.VideoCapture, t: float, fps: float, unit: MediaUnit) -> Optional[np.ndarray]:
+    """读取 t 时刻的帧, 帧号严格落在单元范围内, 越界返回 None。"""
+    last_fno = max(0, int(round((unit.end_time or 0.0) * fps)) - 1)
     fno = min(last_fno, int(round(t * fps)))
     cap.set(cv2.CAP_PROP_POS_FRAMES, fno)
     ok, frame = cap.read()
@@ -98,7 +102,7 @@ def _read_at(cap: cv2.VideoCapture, t: float, fps: float, scene: Scene) -> Optio
 
 
 def sample_scene_frames(
-    cap: cv2.VideoCapture, scene: Scene, fps: float, scfg: SamplingConfig,
+    cap: cv2.VideoCapture, scene: MediaUnit, fps: float, scfg: SamplingConfig,
     n: Optional[int] = None,
 ) -> list[tuple[float, np.ndarray]]:
     """按时间等距采样场景帧, 返回 ``[(时刻秒, 帧)]``。
@@ -110,11 +114,14 @@ def sample_scene_frames(
     这样 caption 复用的就是原来那个"时间中点精确帧", 描述不会因为换帧而改变。
     """
     n = max(1, int(n if n is not None else scfg.max_frames))
-    mid = scene.start + scene.duration / 2.0
-    if scene.duration <= 0 or n == 1:
+    start = scene.start_time or 0.0
+    end = scene.end_time if scene.end_time is not None else start
+    dur = scene.duration or 0.0
+    mid = start + dur / 2.0
+    if dur <= 0 or n == 1:
         times = [mid]
     else:
-        times = list(np.linspace(scene.start, scene.end - 1e-3, n))
+        times = list(np.linspace(start, end - 1e-3, n))
         k = int(np.argmin([abs(t - mid) for t in times]))
         times[k] = mid
     out: list[tuple[float, np.ndarray]] = []
@@ -126,7 +133,7 @@ def sample_scene_frames(
 
 
 def _sample_frames(
-    cap: cv2.VideoCapture, scene: Scene, fps: float, scfg: SamplingConfig,
+    cap: cv2.VideoCapture, scene: MediaUnit, fps: float, scfg: SamplingConfig,
     n: Optional[int] = None,
 ) -> list[np.ndarray]:
     return [f for _, f in sample_scene_frames(cap, scene, fps, scfg, n)]
@@ -178,17 +185,19 @@ def _flow_features(
 
 
 def _motion_and_flow(
-    cap: cv2.VideoCapture, scene: Scene, fps: float, scfg: SamplingConfig,
+    cap: cv2.VideoCapture, scene: MediaUnit, fps: float, scfg: SamplingConfig,
     denoise: bool = False,
 ) -> tuple[float, float, float, float]:
-    """返回场景内 (motion, flow_mag, flow_coherence, flow_radial) 均值。"""
-    gap = min(scfg.motion_gap, max(scene.duration / 4.0, 1.0 / fps))
+    """返回单元内 (motion, flow_mag, flow_coherence, flow_radial) 均值。"""
+    start = scene.start_time or 0.0
+    duration = scene.duration or 0.0
+    gap = min(scfg.motion_gap, max(duration / 4.0, 1.0 / fps))
     diffs: list[float] = []
     mags: list[float] = []
     cohs: list[float] = []
     rads: list[float] = []
     for frac in (0.3, 0.7):
-        t = scene.start + scene.duration * frac
+        t = start + duration * frac
         f1 = _read_at(cap, t, fps, scene)
         f2 = _read_at(cap, t + gap, fps, scene)
         if f1 is None or f2 is None:
@@ -208,18 +217,11 @@ def _motion_and_flow(
     )
 
 
-def analyze_visual(
-    cap: cv2.VideoCapture, scene: Scene, fps: float, scfg: SamplingConfig,
-    frames: Optional[list[np.ndarray]] = None,
-) -> SceneFeatures:
-    """对单个场景抽帧并计算视觉特征。
-
-    ``frames`` 可由调用方预先用 :func:`sample_scene_frames` 采好并复用,
-    避免每个场景重复 seek。
-    """
-    feat = SceneFeatures()
-    if frames is None:
-        frames = _sample_frames(cap, scene, fps, scfg)
+def visual_features_from_frames(
+    frames: list[np.ndarray], scfg: SamplingConfig
+) -> UnitFeatures:
+    """单帧/多帧的静态视觉特征(图片与视频共用; 不含运动/光流)。"""
+    feat = UnitFeatures()
     if not frames:
         return feat
 
@@ -230,7 +232,6 @@ def analyze_visual(
     hsvs = [cv2.cvtColor(f, cv2.COLOR_BGR2HSV) for f in small]
     feat.saturation = float(np.mean([h[:, :, 1].mean() for h in hsvs]))
     feat.is_bw = feat.saturation < scfg.bw_saturation
-    denoise = scfg.denoise and feat.is_bw
     feat.sharpness = float(np.mean([cv2.Laplacian(g, cv2.CV_64F).var() for g in grays]))
     feat.text_score = float(np.mean([_edge_ratio(g) for g in grays]))
     # 底部 1/3 边缘密度(字幕通常在画面下部)
@@ -240,9 +241,27 @@ def analyze_visual(
     feat.mean_b = float(np.mean([m[0] for m in bgr]))
     feat.mean_g = float(np.mean([m[1] for m in bgr]))
     feat.mean_r = float(np.mean([m[2] for m in bgr]))
+    return feat
+
+
+def analyze_visual(
+    cap: cv2.VideoCapture, scene: MediaUnit, fps: float, scfg: SamplingConfig,
+    frames: Optional[list[np.ndarray]] = None,
+) -> UnitFeatures:
+    """对单个单元抽帧并计算视觉特征。
+
+    ``frames`` 可由调用方预先用 :func:`sample_scene_frames` 采好并复用,
+    避免每个场景重复 seek。
+    """
+    if frames is None:
+        frames = _sample_frames(cap, scene, fps, scfg)
+    feat = visual_features_from_frames(frames, scfg)
+    if not frames:
+        return feat
 
     # 运动量 + 光流(运镜): 用相隔 motion_gap 的帧对, 避免长场景里把"内容变化"误当"镜头运动"
     # 黑白片颗粒会让帧差虚高, 算帧差/光流前先高斯去噪(denoise)
+    denoise = scfg.denoise and feat.is_bw
     feat.motion, feat.flow_mag, feat.flow_coherence, feat.flow_radial = _motion_and_flow(
         cap, scene, fps, scfg, denoise
     )
@@ -298,12 +317,14 @@ def decode_audio(path: str, acfg: AudioConfig) -> Optional[AudioTrack]:
 
 
 def scene_audio_features(
-    track: AudioTrack, scene: Scene, acfg: AudioConfig
+    track: AudioTrack, scene: MediaUnit, acfg: AudioConfig
 ) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float], Optional[float]]:
-    """聚合场景内的音频帧, 返回 (rms, zcr, speech, music, silence) 占比。"""
+    """聚合单元内的音频帧, 返回 (rms, zcr, speech, music, silence) 占比。"""
     if track is None:
         return None, None, None, None, None
-    mask = (track.times >= scene.start) & (track.times < scene.end)
+    start = scene.start_time or 0.0
+    end = scene.end_time if scene.end_time is not None else start
+    mask = (track.times >= start) & (track.times < end)
     idx = np.where(mask)[0]
     if idx.size == 0:
         return None, None, None, None, None

@@ -1,17 +1,28 @@
-"""处理流水线: 检测 -> 切片 -> 特征 -> 语义 -> 入库。"""
+"""处理流水线: 按媒体类型分派 -> 探测 -> 分析与语义 -> 入库。
+
+三种媒体的共性: 都登记成一个 Asset, 再切成若干 Media Unit 入库;
+差异只在「怎么切」和「用什么特征/模型」。
+"""
 from __future__ import annotations
 
 import logging
 import os
+import tempfile
 import time
-from typing import Iterable
+from typing import Any, Iterable, Optional
 
-from . import db as dbmod
-from . import caption, detection, features, output, semantic, subshot, tags
-from .config import Config
-from .models import SceneResult
+import numpy as np
+
+from . import audio as audiomod
+from . import caption, clap, db as dbmod, detection, features, media, ocr, output, semantic, subshot, tags
+from .config import ClapConfig, Config
+from .models import (
+    KIND_AUDIO, KIND_VIDEO, MediaUnit, TagHit, UnitResult, UnitTags, tag_hits,
+)
 
 log = logging.getLogger(__name__)
+
+_UNSET = object()   # 区分「未传模型」与「明确传 None(加载失败/不需要)」
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -21,13 +32,59 @@ def _fmt_duration(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def process_video(path: str, cfg: Config) -> int:
-    """处理单个视频, 写入数据库, 返回 video_id。源视频保持原位, 只读。"""
+def _ensure_caption_model(cfg: Config, model_pack: Any) -> Optional[dict[str, Any]]:
+    if model_pack is not _UNSET:
+        return model_pack
+    return caption.load_model(cfg.caption) if cfg.caption.enabled else None
+
+
+def _ensure_clap_model(cfg: Config, model_pack: Any) -> Optional["clap.ClapPack"]:
+    if model_pack is not _UNSET:
+        return model_pack
+    return clap.load_model(cfg.audio.clap) if cfg.audio.clap.enabled else None
+
+
+def _vlm_hits(res: caption.CaptionResult, cfg: Config) -> list[TagHit]:
+    """VLM 输出的情绪/景别/内容 -> 带来源的标签。"""
+    names = list(res.mood)
+    if res.shot_scale:
+        names.append(res.shot_scale)
+    if res.content:
+        names.append(res.content)
+    version = caption.model_version()
+    return [
+        TagHit(name=n, source="vlm", model_name=cfg.caption.model, model_version=version)
+        for n in names
+    ]
+
+
+def process_asset(
+    path: str, cfg: Config, caption_model: Any = _UNSET, clap_model: Any = _UNSET
+) -> int:
+    """按扩展名分派到视频/音频/图片管线, 返回 asset_id。"""
+    kind = media.kind_for(path)
+    if kind is None:
+        raise RuntimeError(
+            f"不支持的媒体类型: {path}\n"
+            f"支持: 视频 {', '.join(media.VIDEO_EXTS)}; "
+            f"音频 {', '.join(media.AUDIO_EXTS)}; 图片 {', '.join(media.IMAGE_EXTS)}"
+        )
+    if kind == KIND_VIDEO:
+        return process_video(path, cfg, caption_model)
+    if kind == KIND_AUDIO:
+        return process_audio(path, cfg, clap_model)
+    return process_image(path, cfg, caption_model)
+
+
+# ---- 视频(镜头切片) ----
+
+def process_video(path: str, cfg: Config, caption_model: Any = _UNSET) -> int:
+    """处理单个视频, 写入数据库, 返回 asset_id。源视频保持原位, 只读。"""
     t0 = time.time()
     info, cap = features.probe_video(path)
     fps = info.fps or 1.0
     log.info(
-        "开始处理 %s(%s, %dx%d, %.2ffps)",
+        "开始处理视频 %s(%s, %dx%d, %.2ffps)",
         os.path.basename(path), _fmt_duration(info.duration or 0.0),
         info.width, info.height, fps,
     )
@@ -44,10 +101,10 @@ def process_video(path: str, cfg: Config) -> int:
     before = len(scenes)
     scenes = subshot.split_subshots(cap, scenes, fps, cfg.sampling, cfg.subshot)
     if len(scenes) != before:
-        log.info("子镜头分割后 %d 个切片(%+d)", len(scenes), len(scenes) - before)
+        log.info("子镜头分割后 %d 个单元(%+d)", len(scenes), len(scenes) - before)
     for sc in scenes:  # 以 cv2 帧率为准, 重算帧号
-        sc.frame_start = int(round(sc.start * fps))
-        sc.frame_end = int(round(sc.end * fps))
+        sc.frame_start = int(round((sc.start_time or 0.0) * fps))
+        sc.frame_end = int(round((sc.end_time or 0.0) * fps))
 
     # 2) 音频解码(整段一次)
     audio_track = None
@@ -56,16 +113,16 @@ def process_video(path: str, cfg: Config) -> int:
     info.has_audio = audio_track is not None
     log.info("音频: %s", "已解码" if audio_track is not None else "无/未解码")
 
-    # 3) 逐场景: 视觉/音频特征 + 经典 CV 标签 + Qwen 语义(描述/情绪/景别/内容)
-    caption_model = caption.load_model(cfg.caption) if cfg.caption.enabled else None
-    results: list[SceneResult] = []
+    # 3) 逐单元: 视觉/音频特征 + 经典 CV 标签 + Qwen 语义(描述/情绪/景别/内容)
+    model_pack = _ensure_caption_model(cfg, caption_model)
+    results: list[UnitResult] = []
     total = len(scenes)
     step = max(1, total // 20)          # 大约每 5% 报一次进度
-    log.info("开始逐切片分析: %d 个切片%s", total, " + 语义描述" if caption_model else "(仅 CV 标签)")
+    log.info("开始逐单元分析: %d 个单元%s", total, " + 语义描述" if model_pack else "(仅 CV 标签)")
     try:
         for i, sc in enumerate(scenes, 1):
             t_cv = time.time()
-            # 每个场景只 seek 一次: 特征与 caption 复用同一批采样帧
+            # 每个单元只 seek 一次: 特征与 caption 复用同一批采样帧
             samples = features.sample_scene_frames(cap, sc, fps, cfg.sampling)
             feat = features.analyze_visual(
                 cap, sc, fps, cfg.sampling, frames=[f for _, f in samples]
@@ -78,40 +135,31 @@ def process_video(path: str, cfg: Config) -> int:
                 feat.speech_ratio, feat.music_ratio, feat.silence_ratio = speech, music, silence
             cls = semantic.classify(sc, feat, cfg.semantic, audio_available=info.has_audio)
             cv_tags = tags.derive_tags(feat, cfg.tagging)  # 字幕/光线/色调/运镜/动态
-            content_tags = list(cv_tags)
-            tag_sources = {t: "cv" for t in cv_tags}
+            hits = tag_hits(cv_tags, "cv")
             description = ""
             cv_cost = time.time() - t_cv
             vlm_cost = 0.0
-            if caption_model is not None:
+            if model_pack is not None:
                 t_vlm = time.time()
                 reuse = samples if cfg.caption.reuse_feature_frames else None
                 cap_res = caption.scene_description(
-                    cap, sc, fps, caption_model, cfg.caption, frames=reuse
+                    cap, sc, fps, model_pack, cfg.caption, frames=reuse
                 )
                 description = cap_res.description
-                vlm_tags = list(cap_res.mood)                     # 情绪
-                if cap_res.shot_scale:
-                    vlm_tags.append(cap_res.shot_scale)           # 景别
-                if cap_res.content:
-                    vlm_tags.append(cap_res.content)              # 内容
-                content_tags.extend(vlm_tags)
-                for name in vlm_tags:
-                    tag_sources.setdefault(name, "vlm")
+                hits.extend(_vlm_hits(cap_res, cfg))
                 vlm_cost = time.time() - t_vlm
-            results.append(SceneResult(
-                scene=sc, tags=cls, features=feat, content_tags=content_tags,
-                tag_sources=tag_sources,
+            results.append(UnitResult(
+                unit=sc, tags=cls, features=feat, hits=hits,
                 description=description,
                 description_source="vlm" if description else "",
                 description_model=cfg.caption.model if description else "",
             ))
-            log.debug("切片 %d: CV %.2fs + VLM %.2fs", i, cv_cost, vlm_cost)
+            log.debug("单元 %d: CV %.2fs + VLM %.2fs", i, cv_cost, vlm_cost)
             if i % step == 0 or i == total:
                 elapsed = time.time() - t0
                 eta = elapsed / i * (total - i)
                 log.info(
-                    "切片 %d/%d (%.0f%%) 已用 %s, 预计还需 %s",
+                    "单元 %d/%d (%.0f%%) 已用 %s, 预计还需 %s",
                     i, total, 100.0 * i / total,
                     _fmt_duration(elapsed), _fmt_duration(eta),
                 )
@@ -123,25 +171,212 @@ def process_video(path: str, cfg: Config) -> int:
         log.info("切出片段…")
         output.extract_clips(path, results, cfg)
 
-    # 5) 入库: upsert 视频 -> 非破坏性更新场景
+    # 5) 入库: upsert 资产 -> 非破坏性更新单元
     #    不再 renumber_ids(): 主键被事件/人工标注引用, 重排会让这些引用错位。
     log.info("写入数据库…")
     with dbmod.Database(dbmod.db_path(cfg)) as db:
-        video_id = db.upsert_video(info)
-        db.replace_scenes(video_id, results)
+        asset_id = db.upsert_asset(info)
+        db.replace_units(asset_id, results)
 
     log.info(
-        "已处理 %s: %d 个切片, 耗时 %s",
+        "已处理 %s: %d 个单元, 耗时 %s",
         os.path.basename(path), len(results), _fmt_duration(time.time() - t0),
     )
-    return video_id
+    return asset_id
+
+
+# ---- 图片(单单元, 无时间轴) ----
+
+def _ocr_image(path: str, frame: np.ndarray, cfg: Config) -> str:
+    """识别图片文字; 大图先缩到 ocr_max_side, 避免 Vision 在超大图上不稳。"""
+    if not cfg.image.ocr or not cfg.ocr.enabled:
+        return ""
+    src = path
+    tmp_path = ""
+    try:
+        h, w = frame.shape[:2]
+        limit = max(256, int(cfg.image.ocr_max_side or 1600))
+        if max(h, w) > limit:
+            import cv2
+
+            scale = limit / float(max(h, w))
+            small = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))))
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as fh:
+                tmp_path = fh.name
+            cv2.imwrite(tmp_path, small, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            src = tmp_path
+        return ocr.ocr_text([src], langs=cfg.ocr.langs)[0].strip()
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def process_image(path: str, cfg: Config, caption_model: Any = _UNSET) -> int:
+    """处理单张图片: CV 特征 + VLM 描述 + OCR 文字, 写成一个无时间轴单元。"""
+    t0 = time.time()
+    info = media.probe_image(path)
+    frame = media.read_image(path)
+    if frame is None:
+        raise RuntimeError(f"读不到图片: {path}")
+    log.info("开始处理图片 %s(%dx%d)", os.path.basename(path), info.width, info.height)
+
+    feat = features.visual_features_from_frames([frame], cfg.sampling)
+    feat.motion = 0.0                     # 静态画面, 便于与视频单元统一筛选
+    hits = tag_hits(tags.derive_image_tags(feat, cfg.tagging), "cv")
+
+    model_pack = _ensure_caption_model(cfg, caption_model)
+    description = ""
+    if model_pack is not None:
+        cap_res = caption.describe_image(path, model_pack, cfg.caption)
+        description = cap_res.description
+        hits.extend(_vlm_hits(cap_res, cfg))
+
+    ocr_text = _ocr_image(path, frame, cfg)
+    unit = MediaUnit(index=0)             # 图片没有时间轴: start/end 都是 None
+    result = UnitResult(
+        unit=unit, tags=UnitTags(), features=feat, hits=hits,
+        description=description,
+        description_source="vlm" if description else "",
+        description_model=cfg.caption.model if description else "",
+        ocr_text=ocr_text,
+    )
+
+    with dbmod.Database(dbmod.db_path(cfg)) as db:
+        asset_id = db.upsert_asset(info)
+        db.replace_units(asset_id, [result])
+
+    log.info(
+        "已处理 %s: 1 个单元(OCR %d 字), 耗时 %s",
+        os.path.basename(path), len(ocr_text), _fmt_duration(time.time() - t0),
+    )
+    return asset_id
+
+
+# ---- 音频(整首或静音切段) ----
+
+_AUDIO_USE = {
+    "music": "背景音乐素材",
+    "sfx": "音效素材",
+    "speech": "人声素材",
+    "ambience": "环境音素材",
+}
+
+
+def _audio_unit_tags(
+    clap_hits: list[tuple[str, float]], clap_cfg: ClapConfig
+) -> UnitTags:
+    """把 CLAP 命中的类型标签映射到 ``audio`` 分类(没有命中就留 unknown)。"""
+    classes = {
+        clap_cfg.type_labels[name]
+        for name, _ in clap_hits
+        if name in clap_cfg.type_labels
+    }
+    cls = UnitTags()
+    if len(classes) == 1:
+        only = next(iter(classes))
+        cls.audio = only
+        cls.suggested_use = _AUDIO_USE.get(only, "一般素材")
+    elif classes:
+        cls.audio = "mixed"
+    return cls
+
+
+def process_audio(path: str, cfg: Config, clap_model: Any = _UNSET) -> int:
+    """处理单个音频: DSP 特征 + 可选 CLAP 标签/向量, 按配置切段(默认整首)。"""
+    t0 = time.time()
+    info = media.probe_audio(path)
+    log.info(
+        "开始处理音频 %s(%s, %s Hz, %s 声道)",
+        os.path.basename(path), _fmt_duration(info.duration or 0.0),
+        info.sample_rate or "?", info.channels or "?",
+    )
+
+    analysis = audiomod.analyze_file(path, cfg.audio.dsp)
+    if analysis is None:
+        raise RuntimeError(
+            f"音频解码失败(需要 ffmpeg 且文件含音频流): {path}"
+        )
+    if info.duration is None:
+        info.duration = analysis.duration
+
+    ranges = audiomod.segment_ranges(analysis, cfg.audio.segmentation)
+    log.info("音频切段: %d 个单元(策略 %s)", len(ranges),
+             "silence" if cfg.audio.segmentation.enabled else "整首")
+
+    model_pack = _ensure_clap_model(cfg, clap_model)
+    results: list[UnitResult] = []
+    embeddings: dict[int, np.ndarray] = {}
+    for i, (start, end) in enumerate(ranges):
+        feat = audiomod.features_for(analysis, start, end, cfg.audio.dsp)
+        hits: list[TagHit] = []
+        desc_parts = [audiomod.describe(feat, end - start, info)]
+        clap_hits: list[tuple[str, float]] = []
+        if model_pack is not None:
+            clap_hits, vec = clap.analyze(path, start, end, model_pack, cfg.audio.clap)
+            for name, score in clap_hits:
+                hits.append(TagHit(
+                    name=name, source="clap", score=score,
+                    model_name=cfg.audio.clap.model,
+                    model_version=clap.model_version(),
+                ))
+            if clap_hits:
+                desc_parts.append("风格：" + "、".join(n for n, _ in clap_hits))
+            if vec is not None and cfg.audio.clap.store_embeddings:
+                embeddings[i] = vec
+
+        unit = MediaUnit(index=i, start_time=start, end_time=end)
+        results.append(UnitResult(
+            unit=unit,
+            tags=_audio_unit_tags(clap_hits, cfg.audio.clap),
+            features=feat,
+            hits=hits,
+            description=" / ".join(p for p in desc_parts if p),
+            description_source=("clap" if clap_hits else "dsp"),
+            description_model=cfg.audio.clap.model if clap_hits else "dsp",
+            ocr_text="",
+        ))
+
+    with dbmod.Database(dbmod.db_path(cfg)) as db:
+        asset_id = db.upsert_asset(info)
+        new_ids = db.replace_units(asset_id, results)
+        if embeddings:
+            for idx, vec in embeddings.items():
+                unit_id = new_ids.get(idx)
+                if unit_id is None:
+                    continue
+                db.upsert_embedding(
+                    unit_id, cfg.audio.clap.model, clap.model_version(),
+                    int(vec.size), vec.astype(np.float32).tobytes(),
+                )
+
+    log.info(
+        "已处理 %s: %d 个单元, 耗时 %s",
+        os.path.basename(path), len(results), _fmt_duration(time.time() - t0),
+    )
+    return asset_id
 
 
 def process_many(paths: Iterable[str], cfg: Config) -> list[int]:
+    """批量处理; 模型只加载一次(caption / CLAP 各一次)。"""
     paths = list(paths)
+    caption_model: Any = _UNSET
+    clap_model: Any = _UNSET
+    if cfg.caption.enabled:
+        caption_model = caption.load_model(cfg.caption)
+    if cfg.audio.clap.enabled:
+        clap_model = clap.load_model(cfg.audio.clap)
     ids: list[int] = []
     for n, path in enumerate(paths, 1):
         if len(paths) > 1:
             log.info("===== [%d/%d] %s =====", n, len(paths), os.path.basename(path))
-        ids.append(process_video(path, cfg))
+        ids.append(process_asset(path, cfg, caption_model, clap_model))
     return ids
+
+
+# 旧名保留: 早期调用方(cli/tests)用 process_video 直接跑视频
+__all__ = [
+    "process_asset", "process_video", "process_audio", "process_image", "process_many",
+]

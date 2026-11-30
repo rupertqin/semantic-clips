@@ -9,7 +9,9 @@ import numpy as np
 from semantic_video import gallery
 from semantic_video.config import Config
 from semantic_video.db import Database
-from semantic_video.models import Scene, SceneFeatures, SceneResult, SceneTags, VideoInfo
+from semantic_video.models import (
+    AssetInfo, MediaUnit, UnitFeatures, UnitResult, UnitTags, tag_hits,
+)
 
 
 def _make_video(path, seconds=6, fps=12, size=(320, 180)):
@@ -24,11 +26,11 @@ def _make_video(path, seconds=6, fps=12, size=(320, 180)):
 
 
 def _result(i, s, e, tags=None, desc=""):
-    return SceneResult(
-        scene=Scene(index=i, start=s, end=e),
-        tags=SceneTags(shot_type="static", content="b_roll", audio="music", pace="normal"),
-        features=SceneFeatures(brightness=100.0),
-        content_tags=tags or [],
+    return UnitResult(
+        unit=MediaUnit(index=i, start_time=s, end_time=e),
+        tags=UnitTags(shot_type="static", content="b_roll", audio="music", pace="normal"),
+        features=UnitFeatures(brightness=100.0),
+        hits=tag_hits(tags or []),
         description=desc,
     )
 
@@ -40,8 +42,8 @@ def _setup(tmp_path):
     db = Database(str(tmp_path / "out" / "db.sqlite"))
     video = tmp_path / "v.mp4"
     _make_video(video)
-    vid = db.upsert_video(VideoInfo(path=str(video), name="v.mp4", duration=6.0, fps=12))
-    db.replace_scenes(
+    vid = db.upsert_asset(AssetInfo(path=str(video), name="v.mp4", duration=6.0, fps=12))
+    db.replace_units(
         vid,
         [
             _result(0, 0, 3, ["人物"], "夜晚森林里独自散步"),
@@ -55,7 +57,7 @@ def test_generate_thumbnails_fills_column(tmp_path):
     cfg, db, vid = _setup(tmp_path)
     made = gallery.generate_thumbnails(db, cfg)
     assert made == 2
-    rows = db.list_scenes(vid)
+    rows = db.list_units(vid)
     for row in rows:
         assert row["thumbnail_path"]
         assert os.path.exists(row["thumbnail_path"])
@@ -75,7 +77,7 @@ def test_build_gallery_embeds_data(tmp_path):
 
     payload = json.loads(re.search(r"const DATA = (\[.*?\]);", html, re.S).group(1))
     assert len(payload) == 2
-    assert payload[0]["video_name"] == "v.mp4"
+    assert payload[0]["asset_name"] == "v.mp4"
     assert "夜晚森林" in payload[0]["description"]
     assert payload[0]["thumb"].startswith("thumbs/")
     assert payload[0]["play"].startswith("file://")

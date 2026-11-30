@@ -7,10 +7,10 @@ import logging
 import os
 import shutil
 import subprocess
-from typing import Any
+from typing import Any, Optional
 
 from .config import Config
-from .models import SceneResult
+from .models import KIND_IMAGE, KIND_VIDEO, MediaUnit, UnitResult
 
 log = logging.getLogger(__name__)
 
@@ -18,11 +18,11 @@ log = logging.getLogger(__name__)
 def _safe_name(name: str) -> str:
     stem = os.path.splitext(name)[0]
     keep = [ch if (ch.isalnum() or ch in "-_") else "_" for ch in stem]
-    return "".join(keep) or "video"
+    return "".join(keep) or "asset"
 
 
-def output_dir(cfg: Config, video_name: str) -> str:
-    d = os.path.join(cfg.output.dir, _safe_name(video_name))
+def output_dir(cfg: Config, asset_name: str) -> str:
+    d = os.path.join(cfg.output.dir, _safe_name(asset_name))
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -39,22 +39,37 @@ def cut_clip(src: str, start: float, duration: float, dst: str, ffmpeg: str) -> 
     subprocess.run(cmd, check=True)
 
 
-def extract_clips(path: str, results: list[SceneResult], cfg: Config) -> None:
-    """按场景边界切出片段, 并把路径写回 result.clip_path。"""
-    ffmpeg = shutil.which(cfg.output.ffmpeg)
+def extract_one(src: str, unit: MediaUnit, dst: str, ffmpeg: Optional[str], kind: str) -> bool:
+    """按单元范围导出: 图片复制一份, 视频/音频按时间切一段。"""
+    if kind == KIND_IMAGE:
+        os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
+        shutil.copy2(src, dst)
+        return True
     if not ffmpeg:
         log.warning("未找到 ffmpeg, 跳过切片")
-        return
+        return False
+    start = unit.start_time or 0.0
+    duration = unit.duration or 0.0
+    cut_clip(src, start, duration, dst, ffmpeg)
+    return True
+
+
+def extract_clips(path: str, results: list[UnitResult], cfg: Config) -> None:
+    """按单元边界切出片段, 并把路径写回 result.clip_path(源文件不动)。"""
+    ffmpeg = shutil.which(cfg.output.ffmpeg)
     out_dir = output_dir(cfg, os.path.basename(path))
     ext = cfg.output.extract_format.lstrip(".")
     for r in results:
-        dst = os.path.join(out_dir, f"{cfg.output.extract_prefix}_{r.scene.index:03d}.{ext}")
-        cut_clip(path, r.scene.start, r.scene.duration, dst, ffmpeg)
+        dst = os.path.join(out_dir, f"{cfg.output.extract_prefix}_{r.unit.index:03d}.{ext}")
+        if not extract_one(path, r.unit, dst, ffmpeg, KIND_VIDEO):
+            continue
         r.clip_path = dst
 
 
 def export_rows(rows: list[dict[str, Any]], out_path: str, fmt: str = "csv") -> None:
-    """把场景查询结果导出为 CSV 或 JSON。"""
+    """把单元查询结果导出为 CSV 或 JSON。"""
+    directory = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(directory, exist_ok=True)
     if fmt == "json":
         with open(out_path, "w", encoding="utf-8") as fh:
             json.dump(rows, fh, ensure_ascii=False, indent=2, default=str)

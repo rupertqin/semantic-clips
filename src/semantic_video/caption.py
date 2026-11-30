@@ -19,7 +19,7 @@ import numpy as np
 
 from .config import CaptionConfig
 from .features import _read_at
-from .models import Scene
+from .models import MediaUnit
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +55,16 @@ class CaptionResult:
     mood: list[str] = field(default_factory=list)   # 情绪标签(1~2 个)
     shot_scale: str = ""                             # 景别
     content: str = ""                                # 内容主体类别
+
+
+def model_version() -> str:
+    """mlx-vlm 的库版本(写入标签/描述的 model_version, 便于追溯批次)。"""
+    try:
+        from importlib.metadata import version
+
+        return str(version("mlx-vlm"))
+    except Exception:
+        return ""
 
 
 def load_model(mcfg: CaptionConfig) -> Optional[dict[str, Any]]:
@@ -156,45 +166,29 @@ def _nearest_sample(
     return frame
 
 
-def scene_description(
-    cap: Any,
-    scene: Scene,
-    fps: float,
-    model_pack: dict[str, Any],
-    mcfg: CaptionConfig,
-    frames: Optional[list[tuple[float, np.ndarray]]] = None,
+def _resize_for_model(frame: np.ndarray, image_size: int) -> np.ndarray:
+    """降采样再送模型: 全分辨率会拖慢视觉编码, 768 长边对语义已足够。"""
+    h, w = frame.shape[:2]
+    scale = min(1.0, image_size / max(1, max(h, w)))
+    if scale < 1.0:
+        return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))))
+    return frame
+
+
+def _describe_frames(
+    frames: list[np.ndarray], model_pack: dict[str, Any], mcfg: CaptionConfig
 ) -> CaptionResult:
-    """对单个场景抽帧并生成结构化语义; 多帧时合并(描述拼接、标签取并集)。
-
-    ``frames`` 是特征阶段已采好的 ``[(时刻, 帧)]``; 传入时优先复用最近的一帧,
-    省掉一次随机 seek(4K 上约 0.45s)。偏差超过 ``mcfg.reuse_max_gap`` 才回退 seek。
-    """
-    n = max(1, int(mcfg.max_frames))
-    if n == 1:
-        times = [scene.start + scene.duration / 2.0]
-    else:
-        lo = scene.start + scene.duration * 0.2
-        hi = scene.end - scene.duration * 0.2
-        times = list(np.linspace(lo, hi, n))
-
+    """对若干帧逐帧生成语义并合并(描述拼接、标签取并集)。"""
     merged = CaptionResult()
     seen_desc: list[str] = []
     tmp_path = ""
     try:
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as fh:
             tmp_path = fh.name
-        for t in times:
-            frame = _nearest_sample(frames, t, mcfg.reuse_max_gap) if frames else None
-            if frame is None:
-                frame = _read_at(cap, t, fps, scene)
-            if frame is None:
+        for frame in frames:
+            frame = _resize_for_model(frame, mcfg.image_size)
+            if not cv2.imwrite(tmp_path, frame):
                 continue
-            # 降采样再送模型: 全分辨率会拖慢视觉编码, 768 长边对语义已足够
-            h, w = frame.shape[:2]
-            scale = min(1.0, mcfg.image_size / max(h, w))
-            if scale < 1.0:
-                frame = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))))
-            cv2.imwrite(tmp_path, frame)
             txt = _generate(model_pack, tmp_path, mcfg)
             if not txt:
                 continue
@@ -214,6 +208,52 @@ def scene_description(
                 os.remove(tmp_path)
             except OSError:
                 pass
-
     merged.description = " / ".join(seen_desc)
     return merged
+
+
+def scene_description(
+    cap: Any,
+    scene: MediaUnit,
+    fps: float,
+    model_pack: dict[str, Any],
+    mcfg: CaptionConfig,
+    frames: Optional[list[tuple[float, np.ndarray]]] = None,
+) -> CaptionResult:
+    """对单个单元抽帧并生成结构化语义; 多帧时合并(描述拼接、标签取并集)。
+
+    ``frames`` 是特征阶段已采好的 ``[(时刻, 帧)]``; 传入时优先复用最近的一帧,
+    省掉一次随机 seek(4K 上约 0.45s)。偏差超过 ``mcfg.reuse_max_gap`` 才回退 seek。
+    """
+    n = max(1, int(mcfg.max_frames))
+    start = scene.start_time or 0.0
+    end = scene.end_time if scene.end_time is not None else start
+    duration = scene.duration or 0.0
+    if n == 1:
+        times = [start + duration / 2.0]
+    else:
+        lo = start + duration * 0.2
+        hi = end - duration * 0.2
+        times = list(np.linspace(lo, hi, n))
+
+    picked: list[np.ndarray] = []
+    for t in times:
+        frame = _nearest_sample(frames, t, mcfg.reuse_max_gap) if frames else None
+        if frame is None:
+            frame = _read_at(cap, t, fps, scene)
+        if frame is not None:
+            picked.append(frame)
+    return _describe_frames(picked, model_pack, mcfg)
+
+
+def describe_image(
+    path: str, model_pack: dict[str, Any], mcfg: CaptionConfig
+) -> CaptionResult:
+    """对一张图片直接生成结构化语义(图片没有时间轴, 不需要 seek)。"""
+    from .media import read_image
+
+    frame = read_image(path)   # 按 EXIF Orientation 摆正
+    if frame is None:
+        log.warning("读不到图片, 跳过语义: %s", path)
+        return CaptionResult()
+    return _describe_frames([frame], model_pack, mcfg)

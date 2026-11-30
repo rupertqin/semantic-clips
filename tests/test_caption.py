@@ -6,7 +6,7 @@ mlx_vlm = pytest.importorskip("mlx_vlm")
 from semantic_video import caption
 from semantic_video.caption import _generate, _nearest_sample, _parse
 from semantic_video.config import CaptionConfig
-from semantic_video.models import Scene
+from semantic_video.models import MediaUnit
 
 
 class _FakeModel:
@@ -133,7 +133,7 @@ def test_scene_description_reuses_frames_without_seek(monkeypatch):
     monkeypatch.setattr(caption, "_read_at", _boom)
     monkeypatch.setattr(caption, "_generate", lambda *a, **k: "场景：森林\n人物：无\n动作：无\n叙事：无")
 
-    scene = Scene(index=0, start=0.0, end=10.0, frame_start=0, frame_end=240)
+    scene = MediaUnit(index=0, start_time=0.0, end_time=10.0, frame_start=0, frame_end=240)
     samples = [(0.0, _frame(10)), (5.0, _frame(20)), (10.0, _frame(30))]
     res = caption.scene_description(
         None, scene, 24.0, {}, CaptionConfig(max_frames=1), frames=samples
@@ -153,7 +153,7 @@ def test_scene_description_falls_back_to_seek_when_gap_too_large(monkeypatch):
     monkeypatch.setattr(caption, "_read_at", _read)
     monkeypatch.setattr(caption, "_generate", lambda *a, **k: "场景：草地\n人物：无\n动作：无\n叙事：无")
 
-    scene = Scene(index=0, start=0.0, end=60.0, frame_start=0, frame_end=1440)
+    scene = MediaUnit(index=0, start_time=0.0, end_time=60.0, frame_start=0, frame_end=1440)
     samples = [(0.0, _frame(10)), (59.0, _frame(20))]  # 离中点 30s 太远
     res = caption.scene_description(
         object(), scene, 24.0, {}, CaptionConfig(max_frames=1, reuse_max_gap=2.0),
