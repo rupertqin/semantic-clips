@@ -17,7 +17,7 @@ from . import db as dbmod
 from . import media
 from . import output
 from . import search as searchmod
-from .config import Config
+from .config import Config, embedding_key
 from .models import KIND_AUDIO, KIND_IMAGE, KIND_LABELS, KIND_VIDEO, MediaUnit
 
 log = logging.getLogger("semantic_video")
@@ -25,8 +25,12 @@ log = logging.getLogger("semantic_video")
 _COMMANDS = {
     "analyze", "detect", "list", "units", "scenes", "tags", "export", "extract",
     "delete", "search", "reindex-search", "scan-ads", "events", "label",
-    "thumbs", "gallery", "caption", "audio-tag",
+    "thumbs", "gallery", "caption", "retag", "audio-embed",
+    "audio-encode", "catalog", "organize",
 }
+# 旧命令名 -> 新命令: 解析层只有 analyze(含库内 ref) 与 retag(库内重算) 两个入口,
+# 这里保留别名并提示一次, 避免旧脚本/肌肉记忆直接失效。
+_RENAMED = {"audio-role": "retag", "audio-tag": "analyze"}
 _KIND_CHOICES = (KIND_VIDEO, KIND_AUDIO, KIND_IMAGE)
 
 
@@ -57,7 +61,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-v", "--verbose", action="store_true", help="输出调试日志")
     p.add_argument("--tag", help="按标签过滤(配合 list / units / export / search)")
     p.add_argument("--kind", choices=_KIND_CHOICES, help="按媒体类型过滤: video/audio/image")
-    p.add_argument("--format", choices=["csv", "json"], default="csv", help="export 输出格式")
+    p.add_argument(
+        "--format", choices=["csv", "json"],
+        help="输出格式(export 默认 csv, catalog 默认 json; 想让下游校验版本就用 json)",
+    )
     p.add_argument("--out", help="export 输出文件路径")
     # 结构化筛选(units / search / export 通用)
     p.add_argument("--shot-type", help="按运镜分类过滤: static/smooth/dynamic")
@@ -83,21 +90,64 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--audio-text", help="search: 用自然语言找音频(CLAP 向量检索, 需装 audio 依赖)"
     )
+    # 音频用途(retag / organize)
+    p.add_argument(
+        "--set", action="append", metavar="REF=ROLE",
+        help="retag: 人工指定用途(可多次), 如 'bgm.mp3=music' 或 '12=sfx'",
+    )
+    p.add_argument(
+        "--min-score", type=float, help="retag: 覆盖用途判定最低相似度(校准用)"
+    )
+    p.add_argument(
+        "--min-margin", type=float, help="retag: 覆盖用途判定前两名最小差值(校准用)"
+    )
+    p.add_argument(
+        "--review", action="store_true",
+        help="retag: 只列出待人工核对的标签(两个候选 + 分差), 不写库",
+    )
+    p.add_argument(
+        "--refresh-embeddings", action="store_true",
+        help="retag: 顺便按当前窗口策略重算音频向量(换口径/新增多窗口后必须跑一次)",
+    )
+    p.add_argument(
+        "--role", help="catalog: 只导出某个用途的素材(music/sfx/ambience/transition)"
+    )
+    p.add_argument(
+        "--root", help="organize: 只整理该目录下的音频(默认由库内路径自动推断)"
+    )
+    p.add_argument(
+        "--apply", action="store_true", help="organize: 真正移动文件(默认只出计划)"
+    )
+    p.add_argument(
+        "--rollback", metavar="MANIFEST",
+        help="organize: 按 manifest 把文件与库内路径还原",
+    )
+    # CLAP 中间产物导出(audio-embed / audio-encode)
+    p.add_argument(
+        "--text", action="append", metavar="TEXT",
+        help="audio-encode: 要编码的文本(可多次), 与音频向量同空间",
+    )
+    p.add_argument(
+        "--texts-file",
+        help="audio-encode: 从文件读文本, 一行一条(故事段落长文本用这个)",
+    )
 
     p.add_argument(
         "command",
         nargs="?",
         default="analyze",
         help=(
-            "analyze(默认)/detect/list/units/scenes/audio-tag/tags/export/extract/"
-            "delete/search/reindex-search/scan-ads/events/label/thumbs/gallery/caption"
+            "analyze(默认)/detect/list/units/scenes/retag/audio-embed/"
+            "audio-encode/catalog/organize/tags/export/extract/delete/search/"
+            "reindex-search/scan-ads/events/label/thumbs/gallery/caption"
         ),
     )
     p.add_argument(
         "inputs",
         nargs="*",
         help=(
-            "analyze/detect: 媒体文件或目录; delete: 资产 id / 文件路径 / 目录; "
+            "analyze/detect: 媒体文件/目录/库内 id(单元或资产); "
+            "delete: 资产 id / 文件路径 / 目录; "
             "units/export/extract: 资产 id 或路径"
         ),
     )
@@ -119,6 +169,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         cfg.jobs = args.jobs
 
     command = args.command
+    if command in _RENAMED:
+        print(f"命令已改名: {command} -> {_RENAMED[command]}", file=sys.stderr)
+        command = _RENAMED[command]
     if command not in _COMMANDS:
         # 不带子命令的裸媒体路径 -> 视为 analyze
         args.inputs = [command, *args.inputs]
@@ -142,7 +195,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         "thumbs": _cmd_thumbs,
         "gallery": _cmd_gallery,
         "caption": _cmd_caption,
-        "audio-tag": _cmd_audio_tag,
+        "retag": _cmd_retag,
+        "audio-embed": _cmd_audio_embed,
+        "audio-encode": _cmd_audio_encode,
+        "catalog": _cmd_catalog,
+        "organize": _cmd_organize,
     }[command]
     return handler(args, cfg)
 
@@ -165,11 +222,11 @@ def _cmd_analyze(args: argparse.Namespace, cfg: Config) -> int:
         log.info("已跳过语义描述(--no-caption), 只做 CV 标签; 之后可用 caption 命令补齐")
     if args.no_clap:
         cfg.audio.clap.enabled = False
-        log.info("已跳过 CLAP 音频标签(--no-clap), 只做 DSP 特征; 之后可用 audio-tag 补齐")
-    inputs = _expand(args.inputs)
+        log.info("已跳过 CLAP 音频标签(--no-clap), 只做 DSP 特征; 之后可用 retag 补齐")
+    inputs = _resolve_db_refs(cfg, _expand(args.inputs))
     if not inputs:
         print(
-            "未找到输入媒体, 用法: semantic-video analyze <视频/音频/图片 或目录>",
+            "未找到输入媒体, 用法: semantic-video analyze <视频/音频/图片 / 目录 / 库内 id>",
             file=sys.stderr,
         )
         return 1
@@ -408,7 +465,7 @@ def _cmd_export(args: argparse.Namespace, cfg: Config) -> int:
         units = _units_for_asset(db, asset_id, args)
         units = _drop_ads(db, units, args.exclude_ads)
 
-    fmt = args.format
+    fmt = args.format or "csv"       # export 的历史默认是 csv, 未显式指定时保持
     ext = "json" if fmt == "json" else "csv"
     if args.out:
         out_path = args.out
@@ -721,34 +778,479 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
-def _cmd_audio_tag(args: argparse.Namespace, cfg: Config) -> int:
-    """重跑音频语义(CLAP 标签 + 向量); 只处理音频资产。"""
-    from .pipeline import process_audio
+def _resolve_db_refs(cfg: Config, inputs: list[str]) -> list[str]:
+    """把「库内 ref(id / 资产名)」换成真实路径, 其余原样返回。
 
-    if not args.inputs:
-        print("用法: semantic-video audio-tag <音频资产 id 或路径>", file=sys.stderr)
+    ``analyze`` 因此可以直接吃 ``analyze 4683`` —— 原来是独立的 ``audio-tag <id>``
+    命令, 现在解析入口只保留 analyze 一个(见 README 的命令表)。
+    """
+    missing = [p for p in inputs if not os.path.exists(p)]
+    if not missing:
+        return inputs
+    resolved: list[str] = []
+    with dbmod.Database(dbmod.db_path(cfg)) as db:
+        for p in inputs:
+            if os.path.exists(p):
+                resolved.append(p)
+                continue
+            try:
+                aid = db.resolve_asset(p)
+                if aid is None and p.isdigit():
+                    # list/search 输出的是单元 id, 也允许直接喂给 analyze
+                    aid = db.asset_id_for_unit(int(p))
+                asset = db.get_asset(aid) if aid is not None else None
+            except Exception:       # 解析失败 -> 交给后面的"文件不存在"
+                asset = None
+            if asset and asset.get("path"):
+                log.info("按库内资产解析: %s -> %s", p, asset["path"])
+                resolved.append(asset["path"])
+            else:
+                resolved.append(p)
+    return resolved
+
+
+def _parse_role_sets(items: list[str]) -> list[tuple[str, str]]:
+    """解析 ``--set ref=role``; 用途必须是已知 role。"""
+    from . import role as rolemod
+
+    out: list[tuple[str, str]] = []
+    for raw in items:
+        if "=" not in raw:
+            raise ValueError(f"--set 需要 <资产id或路径>=<用途>: {raw}")
+        ref, role = raw.rsplit("=", 1)
+        role = role.strip()
+        if role not in rolemod.ROLE_DIRS:
+            raise ValueError(
+                f"未知用途 {role}; 可选: {', '.join(rolemod.ROLE_DIRS)}"
+            )
+        out.append((ref.strip(), role))
+    return out
+
+
+def _refresh_style(description: str, names: list[str]) -> str:
+    """重算标签后刷新描述里的「风格：…」尾段(DSP 事实部分不动)。"""
+    head = (description or "").split(" / 风格：")[0].strip()
+    if not names:
+        return head
+    return head + " / 风格：" + "、".join(names)
+
+
+def _print_uncertain(
+    rows: list[tuple[dict, "rolemod.RoleVerdict", list["clapmod.LabelHit"]]]
+) -> None:
+    """打印待人工核对的标签: 维度 + 两个候选 + 分差 + 时长 + 文件。
+
+    按分差升序 —— 差得越少越该先听; 差得多的往往是"两个都成立"(多标签才是正解)。
+    """
+    from collections import Counter
+
+    status = Counter(h.status for _u, _v, hits in rows for h in hits)
+    print(
+        f"标签核对: 共 {sum(status.values())} 条 — 已确认 {status['detected']}"
+        f" / 旁证确认 {status['confirmed']} / 待核对 {status['uncertain']}"
+    )
+    # 一组并列只列一行(取并列里分数高的那个), 否则同一处歧义会正反各出现一次
+    items: list[tuple[dict, "clapmod.LabelHit"]] = []
+    seen: set[tuple] = set()
+    for u, _v, hits in rows:
+        for h in hits:
+            if h.status != "uncertain" or h.score < h.runner_up_score:
+                continue
+            key = (u.get("id"), h.dimension)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append((u, h))
+    if not items:
+        print("没有待核对的标签")
+        return
+    dims = Counter(h.dimension for _u, h in items)
+    print("按维度: " + " / ".join(f"{k} {v}" for k, v in dims.most_common()))
+    print("")
+    print(f"{'维度':6s} {'候选':10s} {'分数':>6s} {'次名':10s} {'分数':>6s} {'差':>6s} {'时长':>7s} 文件")
+    for u, h in sorted(items, key=lambda x: abs(x[1].score - x[1].runner_up_score)):
+        print(
+            f"{h.dimension:6s} {h.name:10s} {h.score:6.3f} {h.runner_up or '-':10s} "
+            f"{h.runner_up_score:6.3f} {abs(h.score - h.runner_up_score):6.3f} "
+            f"{float(u.get('duration') or 0):6.1f}s {str(u.get('asset_name', ''))[:40]}"
+        )
+
+
+def _print_label_distribution(
+    rows: list[tuple[dict, "rolemod.RoleVerdict", list["clapmod.LabelHit"]]],
+    dim_names: tuple[str, ...] = (),
+) -> None:
+    """按维度打印标签分布: 校准 ``audio.clap.dimensions`` 阈值的唯一依据。
+
+    全空的维度 = 门槛过高或候选词不对; 每条素材都命中同名的维度 = 门槛过低。
+    ``?N`` 表示其中 N 条是 ``uncertain``(前两名太近), 需要人工听。
+    """
+    from collections import Counter, defaultdict
+
+    hits_per_dim: dict[str, Counter] = defaultdict(Counter)
+    uncertain: Counter = Counter()
+    order: list[str] = list(dim_names)
+    for _u, _v, hits in rows:
+        for hit in hits:
+            if hit.dimension not in hits_per_dim:
+                order.append(hit.dimension)
+            hits_per_dim[hit.dimension][hit.name] += 1
+            if hit.status == "uncertain":
+                uncertain[(hit.dimension, hit.name)] += 1
+    if not order:
+        return
+    print("")
+    status = Counter(h.status for _u, _v, hits in rows for h in hits)
+    print(
+        f"语义标签分布(按维度; 共 {sum(status.values())} 条 — 已确认 {status['detected']}"
+        f" / 旁证确认 {status['confirmed']} / 待核对 {status['uncertain']}"
+        f"; 用于校准 audio.clap.dimensions 的阈值):"
+    )
+    for dim in order:
+        counter = hits_per_dim.get(dim) or Counter()
+        total = sum(counter.values())
+        if not total:
+            print(f"  {dim:8s}    0 条  (全空: 阈值过高或候选词不合适)")
+            continue
+        items: list[str] = []
+        for name, n in counter.most_common(6):
+            mark = f"?{uncertain[(dim, name)]}" if uncertain[(dim, name)] else ""
+            items.append(f"{name} {n}{mark}")
+        more = f" …(+{len(counter) - 6})" if len(counter) > 6 else ""
+        print(f"  {dim:8s} {total:4d} 条  " + " / ".join(items) + more)
+
+
+def _print_role_report(
+    rows: list[tuple[dict, "rolemod.RoleVerdict", list["clapmod.LabelHit"]]],
+    dim_names: tuple[str, ...] = (),
+) -> None:
+    """打印用途判定汇总 + 逐条结果(便于人工核对)。"""
+    from collections import Counter
+
+    from . import role as rolemod
+
+    counts = Counter(v.role for _, v, _ in rows)
+    review = [r for r in rows if r[1].needs_review]
+    print(f"用途判定: {len(rows)} 条, 待核对 {len(review)} 条"
+          f"({100.0 * len(review) / max(1, len(rows)):.0f}%)")
+    for role, n in counts.most_common():
+        print(f"  {rolemod.role_label(role):6s} {n}")
+    print("")
+    # 时长单独一列: 判断「短音效 vs 转场」「长音效 vs 配乐」时是最直接的线索
+    print(f"{'文件':46s} {'时长':>7s} {'用途':6s} {'分数':>6s} {'差距':>6s} {'第二':8s} 标签")
+    for u, v, hits in rows:
+        flag = "?" if v.needs_review else " "
+        names = "、".join(h.name for h in hits) or "-"
+        dur = float(u.get("duration") or 0.0)
+        print(
+            f"{str(u.get('asset_name', ''))[:44]:44s}{flag} "
+            f"{dur:6.1f}s {rolemod.role_label(v.role):6s} "
+            f"{v.score:6.3f} {v.margin:6.3f} "
+            f"{rolemod.role_label(v.second):8s} {names}"
+        )
+    _print_label_distribution(rows, dim_names)
+
+
+def _cmd_retag(args: argparse.Namespace, cfg: Config) -> int:
+    """**从库内向量重算**音频标签与用途(不重新解析文件)。
+
+    与 ``analyze`` 的分工: analyze 是"从源文件重新解析"(DSP + 语义 + 向量 + 入库);
+    retag 只重跑"向量 → 标签/用途/描述"这一段, 短素材连原文件都不需要,
+    换词库/调阈值/核对 uncertain 时用它, 比全量重解析快一个量级。
+
+    判定不依赖文件名; 阈值/提示词都在 ``config.yaml`` 的 ``audio.role``。
+    带 ``--set`` 时只做人工指定(不加载模型), 其余情况跑全量重算。
+    """
+    import numpy as np
+
+    from . import clap as clapmod
+    from . import evidence as evidencemod
+    from . import role as rolemod
+    from .models import TagHit
+
+    try:
+        sets = _parse_role_sets(args.set or [])
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    min_score = cfg.audio.role.min_score if args.min_score is None else args.min_score
+    min_margin = cfg.audio.role.min_margin if args.min_margin is None else args.min_margin
+
+    with dbmod.Database(dbmod.db_path(cfg)) as db:
+        if sets:
+            for ref, role in sets:
+                aid = db.resolve_asset(ref)
+                if aid is None:
+                    print(f"未找到资产: {ref}", file=sys.stderr)
+                    continue
+                units = [u for u in db.audio_units() if int(u["asset_id"]) == int(aid)]
+                if not units:
+                    print(f"不是音频资产: {ref}", file=sys.stderr)
+                    continue
+                for u in units:
+                    uid = int(u["id"])
+                    db.set_unit_role(
+                        uid, role, source="user", commit=False, overwrite_user=True,
+                    )
+                    db.set_unit_audio_class(
+                        uid,
+                        rolemod.ROLE_AUDIO_CLASS.get(role, "unknown"),
+                        rolemod.ROLE_USE.get(role, ""),
+                        commit=False,
+                    )
+                print(f"人工指定: {ref} -> {rolemod.role_label(role)}")
+            db.commit()
+            return 0
+
+        units = db.audio_units()
+        if not units:
+            print("库里没有音频单元")
+            return 0
+        if not cfg.audio.role.enabled:
+            print("用途判定已关闭(audio.role.enabled: false)", file=sys.stderr)
+            return 1
+        pack = clapmod.load_model(cfg.audio.clap)
+        if pack is None:
+            print("CLAP 不可用(依赖缺失或配置关闭), 无法判定用途", file=sys.stderr)
+            return 1
+        emb_key = embedding_key(cfg.audio.clap)
+        embs = {
+            uid: np.frombuffer(blob, dtype=np.float32)
+            for uid, _dim, blob in db.iter_embeddings(emb_key)
+        }
+        if not embs and not args.refresh_embeddings:
+            # 换过窗口策略(口径键变了)就会走到这里: 不能拿"没有向量"去覆盖已有标签,
+            # 否则一次误跑会把全库 clap 标签清空
+            print(
+                f"库里没有口径 {emb_key} 的音频向量(换过窗口策略?): "
+                "先跑 `retag --refresh-embeddings`",
+                file=sys.stderr,
+            )
+            return 1
+        texts, owners = rolemod.flatten_prompts(cfg.audio.role.prompts)
+        feats = clapmod.encode_texts(pack, texts)
+        version = clapmod.model_version()
+        dim_names = tuple(d.name for d in pack.dims)
+        refreshed = 0
+
+        rows: list[tuple[dict, rolemod.RoleVerdict, list[clapmod.LabelHit]]] = []
+        skipped_user = 0
+        for u in units:
+            uid = int(u["id"])
+            stored = embs.get(uid)
+            # 常规重算也走裁决: 实测淡入/淡出/静音先否掉不成立的结构候选,
+            # 分差太小的命中再由措辞一致性与多窗口投票确认(与 analyze 路径同一套规则)
+            block = None
+            if cfg.audio.clap.dsp_veto:
+                block = evidencemod.structure_blocker(
+                    evidencemod.StructureFacts.from_row(u)
+                )
+            if stored is None and not args.refresh_embeddings:
+                vec, hits = None, []
+            else:
+                # 短素材用库里向量(不重解码), 长素材逐窗编码以取得投票证据;
+                # --refresh-embeddings 时强制全部重编码。
+                hits, vec = clapmod.tag_unit(
+                    u["asset_path"], float(u["start_time"] or 0.0),
+                    float(u["end_time"] or 0.0), pack, cfg.audio.clap, block,
+                    None if args.refresh_embeddings else stored,
+                )
+            if vec is not None and vec is not stored:
+                refreshed += 1
+                if (cfg.audio.clap.store_embeddings
+                        and not (args.dry_run or args.review)):
+                    db.upsert_embedding(
+                        uid, emb_key, version, int(vec.size),
+                        vec.astype(np.float32).tobytes(),
+                    )
+            verdict = rolemod.classify(
+                vec, feats, owners, min_score=min_score, min_margin=min_margin
+            )
+            rows.append((u, verdict, hits))
+            if args.dry_run or args.review:
+                continue
+            db.replace_tags_by_source(
+                uid, "clap",
+                [
+                    TagHit(name=h.name, source="clap", score=h.score,
+                           model_name=cfg.audio.clap.model, model_version=version,
+                           category=h.dimension, status=h.status)
+                    for h in hits
+                ],
+                model_name=cfg.audio.clap.model, model_version=version,
+            )
+            names = [h.name for h in hits]
+            db.update_unit_description(
+                uid, _refresh_style(u["description"] or "", names),
+                source=("clap" if names else "dsp"),
+                model=(cfg.audio.clap.model if names else "dsp"),
+            )
+            if (u.get("role_source") or "") == "user":
+                skipped_user += 1
+                continue
+            db.set_unit_role(
+                uid, verdict.role, verdict.score, verdict.margin,
+                verdict.second, verdict.scores, source="clap", commit=False,
+            )
+            db.set_unit_audio_class(
+                uid,
+                rolemod.ROLE_AUDIO_CLASS.get(verdict.role, "unknown"),
+                rolemod.suggested_use(verdict),
+                commit=False,
+            )
+        if not (args.dry_run or args.review):
+            db.commit()
+        if args.review:
+            _print_uncertain(rows)
+            print("\n(review: 未写库)")
+            return 0
+        _print_role_report(rows, dim_names)
+
+    if args.dry_run:
+        print("\n(dry-run: 未写库)")
+    elif skipped_user:
+        print(f"保留人工指定 {skipped_user} 条(role_source=user)")
+    if refreshed:
+        print(f"按当前窗口口径重算音频向量 {refreshed} 条(口径键 {emb_key})")
+    return 0
+
+
+def _cmd_catalog(args: argparse.Namespace, cfg: Config) -> int:
+    """导出全库音频素材清单(下游编排系统的唯一入口)。"""
+    from . import catalog as catalogmod
+
+    fmt = args.format or "json"     # 清单的契约是 JSON(带 schema), csv 只做人看的一览
+    out_path = args.out or os.path.join(cfg.output.dir, f"catalog.{fmt}")
+    with dbmod.Database(dbmod.db_path(cfg)) as db:
+        rows = catalogmod.build_rows(db, role=args.role)
+        if not rows:
+            print("库里没有音频单元(先 analyze 入库)")
+            return 0
+        from . import organize as orgmod
+
+        root = orgmod.infer_root([r.get("path") or "" for r in rows])
+        catalogmod.write(rows, out_path, fmt, root=root)
+    print(f"已导出 {catalogmod.summarize(rows)} -> {out_path}")
+    return 0
+
+
+def _cmd_audio_embed(args: argparse.Namespace, cfg: Config) -> int:
+    """导出 CLAP 音频向量 + 标签 + 模型版本(下游不装模型也能做音文匹配)。
+
+    只搬已入库的向量, 不加载模型、不解码音频; 输出 ``.npz`` + 同名 ``.json``。
+    """
+    from . import embedding as embmod
+
+    model = embedding_key(cfg.audio.clap)
+    with dbmod.Database(dbmod.db_path(cfg)) as db:
+        bundle = embmod.build_bundle(db, model)
+    if not bundle.count:
+        print(
+            f"库里没有口径 {model} 的音频向量: 先跑 "
+            "`retag --refresh-embeddings` 重算(或 analyze), 并确认 "
+            "audio.clap.store_embeddings: true",
+            file=sys.stderr,
+        )
+        return 1
+    out_path = args.out or os.path.join(cfg.output.dir, "audio-embeddings.npz")
+    npz_path, manifest_path = embmod.write_bundle(bundle, out_path)
+    print(f"已导出 {embmod.summarize(bundle)} -> {npz_path}")
+    print(f"说明书(模型/版本/逐条元信息): {manifest_path}")
+    for item in bundle.skipped[:5]:
+        print(f"  跳过 unit {item['unit_id']}: {item['reason']}", file=sys.stderr)
+    return 0
+
+
+def _cmd_audio_encode(args: argparse.Namespace, cfg: Config) -> int:
+    """用同一个 CLAP 的文本塔编码文本(下游的故事段落), 输出 JSON 向量。
+
+    下游拿这份向量和 ``audio-embed`` 的音频向量直接点积即可, 无需安装 CLAP。
+    """
+    from . import clap as clapmod
+    from . import embedding as embmod
+
+    texts = [t.strip() for t in (args.text or []) if t and t.strip()]
+    if args.texts_file:
+        try:
+            with open(args.texts_file, "r", encoding="utf-8") as fh:
+                texts.extend(line.strip() for line in fh if line.strip())
+        except OSError as exc:
+            print(f"读取文本文件失败: {exc}", file=sys.stderr)
+            return 1
+    if not texts:
+        print(
+            "用法: semantic-video audio-encode --text 文本 [...] "
+            "或 --texts-file 文件 [--out 路径]",
+            file=sys.stderr,
+        )
         return 1
     if not cfg.audio.clap.enabled:
         print("CLAP 已在配置中关闭(audio.clap.enabled: false)", file=sys.stderr)
         return 1
-    failed = 0
-    for ref in args.inputs:
-        with dbmod.Database(dbmod.db_path(cfg)) as db:
-            aid = db.resolve_asset(ref)
-            asset = db.get_asset(aid) if aid is not None else None
-        if asset is None:
-            print(f"未找到资产: {ref}", file=sys.stderr)
-            failed += 1
-            continue
-        if asset["kind"] != KIND_AUDIO:
-            print(f"不是音频资产: {ref}", file=sys.stderr)
-            failed += 1
-            continue
+    pack = clapmod.load_model(cfg.audio.clap)
+    if pack is None:
+        print(
+            'CLAP 不可用: 需要 pip install -e ".[audio]"(与生成音频向量时同一模型)',
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        vectors = clapmod.encode_texts(pack, texts)
+    except Exception as exc:            # 依赖/设备异常
+        print(f"文本编码失败: {exc}", file=sys.stderr)
+        return 1
+    payload = embmod.text_payload(
+        texts, vectors, embedding_key(cfg.audio.clap), clapmod.model_version()
+    )
+    if args.out:
+        directory = os.path.dirname(os.path.abspath(args.out))
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        print(f"已编码 {len(texts)} 条 -> {args.out}")
+    else:
+        print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def _cmd_organize(args: argparse.Namespace, cfg: Config) -> int:
+    """按用途把音频源文件整理到子目录(默认只出计划, --apply 才移动)。"""
+    from . import organize as orgmod
+
+    with dbmod.Database(dbmod.db_path(cfg)) as db:
+        if args.rollback:
+            ok, bad = orgmod.rollback(args.rollback, db)
+            print(f"还原完成: 成功 {ok} 条, 失败 {bad} 条")
+            return 1 if bad else 0
         try:
-            process_audio(asset["path"], cfg)
-        except (RuntimeError, FileNotFoundError) as exc:
-            log.error("%s", exc)
-            failed += 1
+            plan_obj = orgmod.plan(db, cfg, root=args.root)
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        print(orgmod.describe(plan_obj))
+        for entry in plan_obj.entries:
+            mark = {"planned": "  ", "skipped": "==", "moved": "->"}.get(entry.status, "??")
+            rel_old = os.path.relpath(entry.old_path, plan_obj.root)
+            rel_new = os.path.relpath(entry.new_path, plan_obj.root)
+            extra = f"  ({entry.reason})" if entry.reason else ""
+            print(f"{mark} {entry.status:7s} {rel_old} -> {rel_new}{extra}")
+        if not args.apply:
+            print("\n(dry-run: 未移动任何文件; 确认后加 --apply 执行)")
+            return 0
+        # 移动不可逆: 先备份数据库(文件本身可 rename 还原, 库回滚靠 manifest)
+        if os.path.exists(db.path):
+            backup = f"{db.path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+            shutil.copy2(db.path, backup)
+            print(f"数据库已备份: {backup}")
+        manifest = orgmod.default_manifest_path(cfg, plan_obj.root)
+        orgmod.apply(plan_obj, db, manifest)
+        counts = plan_obj.counts()
+        print("\n完成: " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+        print(f"manifest: {manifest}")
+        print(f"回滚: semantic-video organize --rollback {manifest}")
+    failed = plan_obj.counts().get("failed", 0)
     return 1 if failed else 0
 
 

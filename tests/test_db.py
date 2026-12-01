@@ -134,8 +134,9 @@ def test_renumber_ids(tmp_path):
         "INSERT INTO units(id, asset_id, idx, start_time, end_time, duration) "
         "VALUES (12, 9, 0, 0, 3, 3)"
     )
-    db._conn.execute("INSERT INTO tags(id, name, category) VALUES (100, '自定义X', '其他')")
-    db._conn.execute("INSERT INTO unit_tags(unit_id, tag_id) VALUES (5, 100)")
+    # 远离种子标签表的 id(种子词库已有 100+ 条, 固定 id 容易撞主键)
+    db._conn.execute("INSERT INTO tags(id, name, category) VALUES (50000, '自定义X', '其他')")
+    db._conn.execute("INSERT INTO unit_tags(unit_id, tag_id) VALUES (5, 50000)")
     pid = db._conn.execute("SELECT id FROM tags WHERE name='人物'").fetchone()["id"]
     db._conn.execute("INSERT INTO unit_tags(unit_id, tag_id) VALUES (12, ?)", (pid,))
     db._conn.commit()

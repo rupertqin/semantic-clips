@@ -137,7 +137,9 @@ class TagHit:
     confidence: Optional[float] = None  # 0~1 判定置信度(事件判定用)
     model_name: str = ""
     model_version: str = ""
-    status: str = "detected"
+    status: str = "detected"           # detected | uncertain(命中但前两名太近)
+    # 标签类别: 空 = 交给 db 归到「其他」。CLAP 分维度打标时写维度名(来源/乐器/情绪…)
+    category: str = ""
 
 
 def tag_hits(names: list[str], source: str = "auto", **kwargs: Any) -> list[TagHit]:

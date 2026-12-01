@@ -14,8 +14,8 @@ from typing import Any, Iterable, Optional
 import numpy as np
 
 from . import audio as audiomod
-from . import caption, clap, db as dbmod, detection, features, media, ocr, output, semantic, subshot, tags
-from .config import ClapConfig, Config
+from . import caption, clap, db as dbmod, detection, evidence, features, media, ocr, output, role as rolemod, semantic, subshot, tags
+from .config import ClapConfig, Config, embedding_key
 from .models import (
     KIND_AUDIO, KIND_VIDEO, MediaUnit, TagHit, UnitResult, UnitTags, tag_hits,
 )
@@ -266,13 +266,17 @@ _AUDIO_USE = {
 
 
 def _audio_unit_tags(
-    clap_hits: list[tuple[str, float]], clap_cfg: ClapConfig
+    clap_hits: list[clap.LabelHit], clap_cfg: ClapConfig
 ) -> UnitTags:
-    """把 CLAP 命中的类型标签映射到 ``audio`` 分类(没有命中就留 unknown)。"""
+    """把 CLAP 命中的类型标签映射到 ``audio`` 分类(没有命中就留 unknown)。
+
+    ``type_labels`` 只登记「用途」维度的词(背景音乐/音效/环境音/人声/旁白);
+    来源/乐器/情绪这些内容维度不参与用途判定 —— 内容与用途是两件事(ADR 0003)。
+    """
     classes = {
-        clap_cfg.type_labels[name]
-        for name, _ in clap_hits
-        if name in clap_cfg.type_labels
+        clap_cfg.type_labels[hit.name]
+        for hit in clap_hits
+        if hit.name in clap_cfg.type_labels
     }
     cls = UnitTags()
     if len(classes) == 1:
@@ -307,25 +311,49 @@ def process_audio(path: str, cfg: Config, clap_model: Any = _UNSET) -> int:
              "silence" if cfg.audio.segmentation.enabled else "整首")
 
     model_pack = _ensure_clap_model(cfg, clap_model)
+    # 用途提示词只编码一次(内容驱动, 与文件名无关; 见 role.py)
+    role_feats: Optional[np.ndarray] = None
+    role_owners: list[str] = []
+    if model_pack is not None and cfg.audio.role.enabled:
+        texts, role_owners = rolemod.flatten_prompts(cfg.audio.role.prompts)
+        role_feats = clap.encode_texts(model_pack, texts)
     results: list[UnitResult] = []
     embeddings: dict[int, np.ndarray] = {}
+    verdicts: dict[int, rolemod.RoleVerdict] = {}
     for i, (start, end) in enumerate(ranges):
         feat = audiomod.features_for(analysis, start, end, cfg.audio.dsp)
         hits: list[TagHit] = []
         desc_parts = [audiomod.describe(feat, end - start, info)]
-        clap_hits: list[tuple[str, float]] = []
+        clap_hits: list[clap.LabelHit] = []
         if model_pack is not None:
-            clap_hits, vec = clap.analyze(path, start, end, model_pack, cfg.audio.clap)
-            for name, score in clap_hits:
+            # 常规解析也走裁决: 实测淡入/淡出/静音先剔掉物理上不成立的结构候选,
+            # 分差太小的命中再靠措辞一致性升为 confirmed(见 evidence.py / ADR 0006)
+            block = None
+            if cfg.audio.clap.dsp_veto:
+                block = evidence.structure_blocker(
+                    evidence.StructureFacts.from_features(feat, end - start)
+                )
+            clap_hits, vec = clap.analyze(
+                path, start, end, model_pack, cfg.audio.clap, block=block
+            )
+            for hit in clap_hits:
                 hits.append(TagHit(
-                    name=name, source="clap", score=score,
+                    name=hit.name, source="clap", score=hit.score,
                     model_name=cfg.audio.clap.model,
                     model_version=clap.model_version(),
+                    # 维度名进 tags.category: 检索/报告可以按「乐器」「情绪」分组
+                    category=hit.dimension, status=hit.status,
                 ))
             if clap_hits:
-                desc_parts.append("风格：" + "、".join(n for n, _ in clap_hits))
+                desc_parts.append("风格：" + "、".join(h.name for h in clap_hits))
             if vec is not None and cfg.audio.clap.store_embeddings:
                 embeddings[i] = vec
+            if vec is not None and role_feats is not None:
+                verdicts[i] = rolemod.classify(
+                    vec, role_feats, role_owners,
+                    min_score=cfg.audio.role.min_score,
+                    min_margin=cfg.audio.role.min_margin,
+                )
 
         unit = MediaUnit(index=i, start_time=start, end_time=end)
         results.append(UnitResult(
@@ -348,9 +376,24 @@ def process_audio(path: str, cfg: Config, clap_model: Any = _UNSET) -> int:
                 if unit_id is None:
                     continue
                 db.upsert_embedding(
-                    unit_id, cfg.audio.clap.model, clap.model_version(),
+                    unit_id, embedding_key(cfg.audio.clap), clap.model_version(),
                     int(vec.size), vec.astype(np.float32).tobytes(),
                 )
+        for idx, verdict in verdicts.items():
+            unit_id = new_ids.get(idx)
+            if unit_id is None:
+                continue
+            db.set_unit_role(
+                unit_id, verdict.role, verdict.score, verdict.margin,
+                verdict.second, verdict.scores, source="clap", commit=False,
+            )
+            db.set_unit_audio_class(
+                unit_id,
+                rolemod.ROLE_AUDIO_CLASS.get(verdict.role, "unknown"),
+                rolemod.suggested_use(verdict),
+                commit=False,
+            )
+        db.commit()
 
     log.info(
         "已处理 %s: %d 个单元, 耗时 %s",

@@ -2,7 +2,7 @@
 import numpy as np
 
 from semantic_video import clap
-from semantic_video.config import ClapConfig
+from semantic_video.config import ClapConfig, embedding_key
 from semantic_video.db import Database
 from semantic_video.models import (
     AssetInfo, MediaUnit, UnitFeatures, UnitResult, UnitTags, tag_hits,
@@ -111,17 +111,18 @@ def test_list_units_carries_kind_and_asset(tmp_path):
 def test_embedding_roundtrip_and_text_search(tmp_path, monkeypatch):
     db, video, audio, image = _setup(tmp_path)
     cfg = ClapConfig(min_score=0.1)
+    key = embedding_key(cfg)          # 向量口径键 = 模型 + 窗口聚合方式
     vec_a = np.array([1.0, 0.0], dtype=np.float32)
     vec_b = np.array([0.0, 1.0], dtype=np.float32)
     db.upsert_embedding(
-        db.list_units(audio)[0]["id"], cfg.model, "1", 2, vec_a.tobytes()
+        db.list_units(audio)[0]["id"], key, "1", 2, vec_a.tobytes()
     )
     db.upsert_embedding(
-        db.list_units(image)[0]["id"], cfg.model, "1", 2, vec_b.tobytes()
+        db.list_units(image)[0]["id"], key, "1", 2, vec_b.tobytes()
     )
 
     stored = {uid: np.frombuffer(blob, dtype=np.float32).tolist()
-              for uid, dim, blob in db.iter_embeddings(cfg.model)}
+              for uid, dim, blob in db.iter_embeddings(key)}
     assert len(stored) == 2
 
     monkeypatch.setattr(clap, "text_embedding", lambda pack, text: np.array([1.0, 0.0], dtype=np.float32))

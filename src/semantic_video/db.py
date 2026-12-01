@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from . import search as searchmod
-from .config import Config
+from .config import DEFAULT_CLAP_LABELS, Config
 from .models import AssetInfo, MediaUnit, TagHit, UnitFeatures, UnitResult
 
 log = logging.getLogger(__name__)
@@ -103,6 +103,13 @@ CREATE TABLE IF NOT EXISTS units (
     onset_rate    REAL,
     fade_in       REAL,
     fade_out      REAL,
+    -- 用途判定(CLAP 音频向量驱动, 与文件名无关; 见 role.py 与 docs/adr/0003)
+    audio_role    TEXT,
+    role_score    REAL,
+    role_margin   REAL,
+    role_second   TEXT,
+    role_scores   TEXT,
+    role_source   TEXT,
     UNIQUE(asset_id, idx)
 );
 
@@ -236,6 +243,12 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
         "onset_rate": "REAL",
         "fade_in": "REAL",
         "fade_out": "REAL",
+        "audio_role": "TEXT",
+        "role_score": "REAL",
+        "role_margin": "REAL",
+        "role_second": "TEXT",
+        "role_scores": "TEXT",
+        "role_source": "TEXT",
     },
     "unit_tags": {
         "score": "REAL",
@@ -246,7 +259,7 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
 }
 
 # 预置标签字典 (名称, 类别)
-DEFAULT_TAGS = [
+_DEFAULT_TAGS = [
     # 字幕
     ("有字幕", "字幕"), ("无字幕", "字幕"),
     # 景别
@@ -274,12 +287,16 @@ DEFAULT_TAGS = [
     ("转场", "镜头"),
     # 事件(广告检测写入)
     ("广告", "事件"), ("博彩广告", "事件"),
-    # 音频类型(CLAP 零样本生成)
-    ("背景音乐", "音频"), ("音效", "音频"), ("环境音", "音频"),
-    ("人声", "音频"), ("旁白", "音频"),
-    # 节奏(DSP 的速度分档, 属可测量特征而非语义)
-    ("快节奏", "节奏"), ("中速", "节奏"), ("慢速", "节奏"),
+    # 音频语义维度(CLAP 零样本): 与 config.DEFAULT_CLAP_LABELS 同源, 不另写一份。
+    # 维度名就是 tags.category(用途/来源/事件/乐器/风格/质感/节奏/结构/情绪/人声特征)。
+    *((tag, dim) for dim, tags in DEFAULT_CLAP_LABELS.items() for tag in tags),
+    # 节奏(DSP 的速度分档, 属可测量特征而非语义; 「中速」不是 CLAP 候选)
+    ("中速", "节奏"),
 ]
+
+# 同一标签可能被视觉标签表与音频维度表同时登记(如「情绪:温馨」), 而 tags.name 唯一。
+# 按名称去重, **后出现者优先**: 维度表在最后, 类别以它为准(一个标签只能属于一个类别)。
+DEFAULT_TAGS: list[tuple[str, str]] = list(dict(_DEFAULT_TAGS).items())
 
 # units 表中由技术特征直接填充的列(顺序与 _unit_values 严格一致)
 _UNIT_FEATURE_COLUMNS: tuple[str, ...] = (
@@ -527,6 +544,29 @@ class Database:
         ).fetchone()
         return dict(row) if row else None
 
+    def update_asset_path(
+        self, asset_id: int, new_path: str, commit: bool = True
+    ) -> None:
+        """源文件被移动后同步 ``assets.path``(与 ``name``), 保持库内引用有效。
+
+        ``assets.path`` 有唯一约束: 目标路径已被别的资产占用时直接报错,
+        由调用方(organize)回滚文件, 避免两条资产指向同一个文件。
+
+        ``commit=False`` 供「移动文件 + 改库」需要放在同一事务里的场景。
+        """
+        new_path = os.path.abspath(new_path)
+        taken = self._conn.execute(
+            "SELECT id FROM assets WHERE path = ? AND id != ?", (new_path, int(asset_id))
+        ).fetchone()
+        if taken is not None:
+            raise ValueError(f"目标路径已被资产 #{taken['id']} 占用: {new_path}")
+        self._conn.execute(
+            "UPDATE assets SET path = ?, name = ? WHERE id = ?",
+            (new_path, os.path.basename(new_path), int(asset_id)),
+        )
+        if commit:
+            self._conn.commit()
+
     def assets_under(self, directory: str) -> list[dict[str, Any]]:
         """列出源文件位于 ``directory`` 下(含自身)的全部资产。
 
@@ -634,6 +674,17 @@ class Database:
             "SELECT id FROM assets WHERE name = ?", (os.path.basename(ref),)
         ).fetchone()
         return int(row["id"]) if row else None
+
+    def asset_id_for_unit(self, unit_id: int) -> Optional[int]:
+        """单元 id -> 资产 id。
+
+        ``list`` / ``search`` 输出的是单元 id(``id4676``), 而 ``analyze`` 以资产
+        (= 一个文件) 为单位处理, 所以要能按单元 id 反查。
+        """
+        row = self._conn.execute(
+            "SELECT asset_id FROM units WHERE id = ?", (int(unit_id),)
+        ).fetchone()
+        return int(row["asset_id"]) if row else None
 
     # ---- 语义单元 ----
     def replace_units(self, asset_id: int, results: list[UnitResult]) -> dict[int, int]:
@@ -771,14 +822,23 @@ class Database:
                 )
             if not name:
                 continue
-            row = self._conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
+            category = str(getattr(hit, "category", "") or "").strip()
+            row = self._conn.execute(
+                "SELECT id, category FROM tags WHERE name = ?", (name,)
+            ).fetchone()
             if row is None:
                 cur = self._conn.execute(
-                    "INSERT INTO tags(name, category) VALUES (?, '其他')", (name,)
+                    "INSERT INTO tags(name, category) VALUES (?, ?)",
+                    (name, category or "其他"),
                 )
                 tag_id = cur.lastrowid
             else:
                 tag_id = row["id"]
+                # 自动建过的标签默认落在「其他」: 有明确类别时补上; 人工整理的类别不动
+                if category and (row["category"] or "其他") == "其他":
+                    self._conn.execute(
+                        "UPDATE tags SET category = ? WHERE id = ?", (category, tag_id)
+                    )
             self._conn.execute(
                 "INSERT INTO unit_tags"
                 "(unit_id, tag_id, source, score, confidence, model_name, model_version, status) "
@@ -799,6 +859,37 @@ class Database:
 
     # 向后兼容的私有别名(events.py/gallery.py 早期调用点)
     _add_scene_tags = add_unit_tags
+
+    def replace_tags_by_source(
+        self,
+        unit_id: int,
+        source: str,
+        tags: Sequence[TagInput],
+        model_name: str = "",
+        model_version: str = "",
+        sync: bool = True,
+    ) -> int:
+        """整体替换某来源的标签, 返回删除的旧标签数。
+
+        与 :meth:`_rebuild_machine_tags` 的区别: 后者在 ``tags`` 为空时直接 return
+        (保护 ``--no-clap`` 重跑不清空旧标签), 这里语义是「该来源的结果就该是这些」,
+        空列表也照样清空 —— 重算标签后旧的噪声标签不会残留。
+
+        人工(``user``)与广告(``ocr``)来源不在替换范围内, 调用方也不该传这两个来源。
+        """
+        if source in ("user", "ocr"):
+            raise ValueError(f"不允许整体替换 {source} 来源的标签")
+        removed = self._conn.execute(
+            "DELETE FROM unit_tags WHERE unit_id = ? AND source = ?", (unit_id, source)
+        ).rowcount
+        if tags:
+            self.add_unit_tags(
+                unit_id, tags, source=source,
+                model_name=model_name, model_version=model_version, sync=sync,
+            )
+        elif sync:
+            self._sync_fts(unit_id)
+        return int(removed or 0)
 
     def _migrate_user_tags(self, src_unit: int, dst_unit: int) -> None:
         rows = self._conn.execute(
@@ -970,6 +1061,28 @@ class Database:
         ).fetchall()
         return [(int(r["unit_id"]), int(r["dim"]), bytes(r["vector"])) for r in rows]
 
+    def iter_embeddings_detail(self, model_name: str) -> list[dict[str, Any]]:
+        """向量 + 模型版本(导出契约用)。
+
+        与 :meth:`iter_embeddings` 同源但返回形状不同: 那条路径被检索热循环调用,
+        不为了多一个字段去改它; 导出是离线操作, 用带元信息的形状更方便。
+        """
+        rows = self._conn.execute(
+            "SELECT unit_id, model_name, model_version, dim, vector FROM embeddings "
+            "WHERE model_name = ? ORDER BY unit_id",
+            (model_name,),
+        ).fetchall()
+        return [
+            {
+                "unit_id": int(r["unit_id"]),
+                "model_name": r["model_name"],
+                "model_version": r["model_version"] or "",
+                "dim": int(r["dim"]),
+                "vector": bytes(r["vector"]),
+            }
+            for r in rows
+        ]
+
     # ---- 检索 ----
     def reindex_search(self) -> int:
         """全量重建描述/标签/OCR 索引(改了分词规则或旧库升级后跑一次)。"""
@@ -1104,6 +1217,102 @@ class Database:
             "UPDATE units SET clip_path = ? WHERE id = ?", (clip_path, unit_id)
         )
         self._conn.commit()
+
+    # ---- 音频用途(role) ----
+    def set_unit_role(
+        self,
+        unit_id: int,
+        role: str,
+        score: Optional[float] = None,
+        margin: Optional[float] = None,
+        second: str = "",
+        scores: Optional[dict[str, float]] = None,
+        source: str = "clap",
+        commit: bool = True,
+        overwrite_user: bool = False,
+    ) -> None:
+        """写入用途判定结果(含四类分数, 便于人工核对时复盘)。
+
+        默认**不覆盖人工指定**(``role_source='user'``): ``analyze``/``retag``
+        重跑时人工改判的用途必须保留, 只有 ``retag --set`` 自己才传
+        ``overwrite_user=True``(人工改判人工)。
+        """
+        sql = (
+            "UPDATE units SET audio_role = ?, role_score = ?, role_margin = ?, "
+            "role_second = ?, role_scores = ?, role_source = ? WHERE id = ?"
+        )
+        if not overwrite_user:
+            sql += " AND (role_source IS NULL OR role_source != 'user')"
+        self._conn.execute(
+            sql,
+            (
+                role or None, score, margin, second or None,
+                json.dumps(scores or {}, ensure_ascii=False) if scores else None,
+                source, int(unit_id),
+            ),
+        )
+        if commit:
+            self._conn.commit()
+
+    def set_unit_audio_class(
+        self, unit_id: int, audio: str, suggested_use: str = "", commit: bool = True
+    ) -> None:
+        """更新单元的音频分类与建议用途(用途重算后与 role 保持一致)。"""
+        self._conn.execute(
+            "UPDATE units SET audio = ?, suggested_use = ? WHERE id = ?",
+            (audio or None, suggested_use or None, int(unit_id)),
+        )
+        if commit:
+            self._conn.commit()
+
+    def audio_units(self, role: Optional[str] = None) -> list[dict[str, Any]]:
+        """列出全部音频单元(含用途判定列与素材规格), 按资产/序号排序。
+
+        一条音频若被切段会有多行; 当前 ``audio.segmentation.enabled: false``
+        时一资产一行。用途判定、catalog 导出都用这个查询。
+        """
+        sql = """SELECT u.id, u.asset_id, u.idx, u.start_time, u.end_time, u.duration,
+                        u.rms, u.loudness_db, u.peak_db, u.bpm,
+                        u.silence_ratio, u.fade_in, u.fade_out,
+                        u.spectral_centroid, u.spectral_flatness, u.spectral_rolloff,
+                        u.onset_rate, u.description, u.description_source,
+                        u.audio_role, u.role_score, u.role_margin, u.role_second,
+                        u.role_scores, u.role_source,
+                        a.path AS asset_path, a.name AS asset_name,
+                        a.sample_rate, a.channels, a.duration AS asset_duration
+                   FROM units u JOIN assets a ON a.id = u.asset_id
+                  WHERE a.kind = 'audio'"""
+        params: list[Any] = []
+        if role:
+            sql += " AND u.audio_role = ?"
+            params.append(role)
+        sql += " ORDER BY u.asset_id, u.idx"
+        return [dict(r) for r in self._conn.execute(sql, params)]
+
+    def unit_tags_detail(self, unit_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
+        """``{unit_id: [{name, category, source, score}]}``, 供清单导出附标签。"""
+        ids = [int(i) for i in unit_ids]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" * len(ids))
+        rows = self._conn.execute(
+            f"""SELECT ut.unit_id, t.name, t.category, ut.source, ut.score
+                  FROM unit_tags ut JOIN tags t ON t.id = ut.tag_id
+                 WHERE ut.unit_id IN ({placeholders})
+                 ORDER BY ut.unit_id, t.name""",
+            ids,
+        ).fetchall()
+        out: dict[int, list[dict[str, Any]]] = {}
+        for r in rows:
+            out.setdefault(int(r["unit_id"]), []).append(
+                {
+                    "name": r["name"],
+                    "category": r["category"],
+                    "source": r["source"],
+                    "score": r["score"],
+                }
+            )
+        return out
 
     # ---- 标签 ----
     def list_tags(self) -> list[dict[str, Any]]:

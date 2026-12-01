@@ -53,61 +53,111 @@ audio:
     max_units: 200
 
   # CLAP 零样本音频标签(可选: pip install -e ".[audio]"; 未装则只做 DSP)
-  # score 是余弦相似度, 不是概率; min_score 需按自己的素材实测调整。
+  # score 是余弦相似度, 不是概率; 阈值需按自己的素材实测调整。
+  #
+  # 标签**按维度独立排名**(维度之间不抢 top_k 名额), 维度名同时写进 tags.category:
+  #   用途 / 来源 / 事件 / 乐器 / 风格 / 质感 / 节奏 / 结构 / 情绪 / 人声特征
+  # 默认词库(每个标签 2 条英文提示词)在 src/semantic_video/config.py 的
+  # DEFAULT_CLAP_LABELS; 一般不用在这里重写。**若写了 labels, 是整体替换默认词库**
+  # (不是合并), 所以增删个别标签时请把整份维度表抄过来再改。
   clap:
     enabled: true
     model: laion/clap-htsat-unfused
     device: auto              # auto -> mps 可用则 mps, 否则 cpu
-    top_k: 3
-    min_score: 0.10
-    max_seconds: 30.0         # 每段只取前 N 秒编码
+    # top_k=3 + min_score=0.10 会让每条素材都凑满三个标签(实测「2 秒玻璃提示音」
+    # 被判成「汽车驶过 0.24」「钢琴 0.20」), 收紧到 2/0.20 后噪声明显减少。
+    top_k: 2                  # 维度缺省值(下面的 dimensions 逐维度覆盖)
+    min_score: 0.20
+    min_margin: 0.0           # 「前两名太近」闸门(0=关闭); 命中但不可靠时状态写 uncertain
+    # 两条旁证(都不新增模型), 把"分差太小"的命中从 uncertain 里救出来:
+    #   prompt_confirm: 维度内所有英文措辞都指向同一标签 -> 状态写 confirmed(采信但留痕)
+    #   dsp_veto: 用实测淡入/淡出/静音否掉物理上不成立的结构候选(只否决, 不产生标签)
+    prompt_confirm: true
+    dsp_veto: true
+    max_seconds: 30.0         # 单个窗口的秒数(CLAP 舒适区)
+    # 多窗口: 长音频按首/中/尾铺开 max_windows 个窗口, 不再只看前 30 秒。
+    # 单元向量 = 各窗口均值再 L2 归一化; 标签在多窗口上投票。
+    # 窗口策略写进向量口径键: 改这两个数会让旧向量失效, 需要
+    # `audio-role --refresh-embeddings` 重算(否则会明确报错, 不会静默混算)。
+    max_windows: 4
+    # 局部维度: 这些标签只在某一段成立(一次性事件), 投票时要求"至少出现 1 次";
+    # 其余维度是全局属性(含「结构」—— 循环/渐入/渐出描述整首包络), 要求多数窗口都出现。
+    local_dimensions: [事件]
     store_embeddings: true    # 存向量, 支持 search --audio-text
-    # 标签名 -> 提示词(可改, 中英混排命中更稳)。命中后写入 unit_tags(source='clap')
-    labels:
-      背景音乐: background music soundtrack
-      音效: sound effect impact
-      环境音: ambient environment noise
-      人声: human voice speaking
-      旁白: narration voiceover
-      快节奏: fast tempo energetic rhythm
-      慢速: slow calm tempo
-      温馨: warm gentle cozy music
-      紧张: tense suspenseful dramatic music
-      悲伤: sad melancholic music
-      欢快: happy upbeat cheerful music
-      压抑: dark oppressive heavy music
-      神秘: mysterious ambient music
-      浪漫: romantic soft music
-      宁静: quiet peaceful calm ambience
-      热闹: lively crowded busy ambience
-      孤独: lonely sparse music
-      恐怖: horror eerie scary sound
-      影视配乐: cinematic orchestral film score 电影配乐
-      电子乐: electronic synth beat 电子音乐
-      摇滚: rock guitar drums 摇滚乐
-      钢琴: solo piano melody 钢琴独奏
-      弦乐: string ensemble 弦乐
-      鼓点: drum loop percussion 鼓点节拍
-      雨声: rain falling 下雨的声音
-      风声: wind blowing 刮风的声音
-      海浪: ocean waves 海浪拍岸
-      鸟鸣: birds chirping 鸟叫声
-      城市噪音: city traffic street noise 城市街道噪音
-      机械声: machine engine mechanical sound 机器运转声
-      掌声: applause clapping crowd 掌声
-      脚步声: footsteps walking 走路脚步声
-      关门声: door closing slam 关门声
-      提示音: notification beep alert 电子提示音
-      爆炸: explosion blast 爆炸声
-      汽车驶过: car passing by 汽车驶过
-      人群: crowd chatter people talking 人群说话声
+    # 每维度参数: 内容本身多值的维度(来源/事件/乐器/情绪) top_k=2, 互斥的维度
+    # (风格/质感/节奏/结构) top_k=1。**各维度的 min_score 不能统一**: 实测 top1 相似度
+    # 中位数差得很远(来源 0.13 / 质感 0.19 / 乐器 0.31 / 风格 0.33), 一个全局门槛必然
+    # 让某些维度恒空、某些恒满。下面这组是在 97 条真实素材上测出的值(覆盖率约 1/5~1/2),
+    # 换曲库后用 `semantic-video audio-role --dry-run` 看分布重调:
+    #   某维度 0 条 = 门槛过高或缺词; 每条素材都命中同一个词 = 门槛过低。
+    dimensions:
+      用途:     {top_k: 2, min_score: 0.28, min_margin: 0.02}
+      来源:     {top_k: 2, min_score: 0.24, min_margin: 0.02}
+      事件:     {top_k: 2, min_score: 0.26, min_margin: 0.04}
+      乐器:     {top_k: 2, min_score: 0.28, min_margin: 0.04}
+      风格:     {top_k: 1, min_score: 0.28, min_margin: 0.04}
+      质感:     {top_k: 1, min_score: 0.26, min_margin: 0.04}
+      节奏:     {top_k: 1, min_score: 0.28, min_margin: 0.04}
+      结构:     {top_k: 1, min_score: 0.26, min_margin: 0.06}
+      情绪:     {top_k: 2, min_score: 0.30, min_margin: 0.06}
+      人声特征: {top_k: 1, min_score: 0.26, min_margin: 0.04}
     # 标签 -> 单元的 audio 分类(music/sfx/speech/ambience)
+    # 只登记「用途」维度的词: 内容维度(乐器/情绪/来源)不决定用途(见 docs/adr/0003)
     type_labels:
       背景音乐: music
       环境音: ambience
       音效: sfx
       人声: speech
       旁白: speech
+
+  # 音频用途判定(配乐/音效/环境音/转场/人声)。
+  # 只由音频向量驱动, 不看文件名 —— 素材名可能是 48K_1874446514.m4a 这种无意义串。
+  # 每类多组英文提示词, 取该类最大相似度为分数; 分数太低或前两名差距太小
+  # 判定为不可靠, 归入「待核对」目录交人工核对(见 docs/adr/0003)。
+  role:
+    enabled: true
+    # 不可靠闸门(相似度不是概率, 需按素材实测; 实跑 97 条后校准)
+    # min_margin 0.03: 实测 0.02 时「掌声 vs 转场」这类只差 0.02 的误判会漏过闸门
+    min_score: 0.15
+    min_margin: 0.03
+    # 用途 -> 提示词(英文; 中文提示词相似度整体偏低)。每类保持 6 条:
+    # 分数取类内最大值, 提示词多的类会系统性占便宜。
+    prompts:
+      music:
+        - background music
+        - instrumental music
+        - cinematic soundtrack
+        - melodic piano music
+        - orchestral score
+        - upbeat corporate music
+      sfx:
+        - sound effect
+        - foley sound
+        - applause and clapping
+        - telephone ring
+        - page turn sound
+        - footsteps on leaves
+      ambience:
+        - ambient background noise
+        - forest ambience birds
+        - rain and wind ambience
+        - ocean waves ambience
+        - crowd chatter ambience
+        - continuous nature soundscape
+      transition:
+        - transition whoosh
+        - riser sound effect
+        - swoosh transition
+        - cinematic braam impact
+        - dramatic sting
+        - glitch transition sweep
+      speech:
+        - human speech
+        - narration voice over
+        - people talking
+        - person speaking
+        - podcast host speaking
+        - voice announcement
 
 # 图片: 语义沿用 Qwen2.5-VL, 图中文字用 macOS Vision OCR(与描述分开存并进检索)
 image:

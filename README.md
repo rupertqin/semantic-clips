@@ -3,6 +3,8 @@
 本地**多模态媒体语义化**工具：把视频、音频、图片登记为「资产」，切成参与检索的「语义单元」，打上可溯源标签并写入 SQLite。视频切成镜头、音频按需切成片段、图片单张成单元，统一用标签、关键词、时长和媒体类型检索，供剪辑找素材。
 
 > **核心约定**：源文件**保持原位、绝不移动/复制进本项目**。本工具只读源文件，把处理结果（时间范围、描述、标签、OCR）写入数据库；只有 `extract` 才会按需生成副本。
+>
+> **唯一例外**：`organize --apply` 会按音频用途把源文件整理到子目录（用户显式发起，用于逐条试听核对）。它同盘移动、先写 manifest、逐条同步库内路径、失败回滚，移动前备份数据库；详见 `docs/adr/0003`。
 
 ## 数据模型
 
@@ -50,12 +52,75 @@ assets ──< units ──< unit_tags >── tags
 | 层 | 工具 | 产出 |
 |---|---|---|
 | 信号 | FFmpeg + numpy（不依赖 librosa） | 响度/峰值、BPM、谱质心/平坦度/滚降、过零率、静音占比、淡入淡出 |
-| 语义（可选） | CLAP（`transformers`，`laion/clap-htsat-unfused`） | 零样本标签（背景音乐/音效/环境音/人声 + 情绪氛围）、音文向量 |
+| 语义（可选） | CLAP（`transformers`，`laion/clap-htsat-unfused`） | 10 个维度的零样本标签（用途/来源/事件/乐器/风格/质感/节奏/结构/情绪/人声特征）、音文向量 |
 
 - DSP **不根据阈值硬造语义**：频谱质心高不等于「情绪明亮」，所以 DSP 只写数值与事实性描述（`时长 / BPM / 响度 / 静音占比 / 淡入淡出`），语义标签的来源记为 `clap`。
 - CLAP 的 `score` 是**余弦相似度，不是概率**；`min_score` 需按自己的素材实测。
+- 标签**按维度独立排名**：维度之间不抢 `top_k` 名额，每个维度有自己的门槛，维度名写进 `tags.category`。所有候选挤在一个池子里时，`top_k` 会被最泛化的词占满（实测「2 秒玻璃提示音」被判成「汽车驶过 / 钢琴」）——所以扩词之前必须先分维度，见 `docs/adr/0005`。
+- 「分差太小」的命中靠三条旁证裁决，都不新增模型：**措辞一致性**（维度内所有英文措辞指向同一标签 → `confirmed`）、**DSP 结构事实**（实测淡入/淡出/静音否决物理上不成立的 渐入/渐出/循环；只否决、不产生标签，见 `docs/adr/0006`）、**多窗口投票**（长素材切最多 4 窗、首中尾铺开，全局维度要求多数窗口都出现，一次性的「事件」只要求出现一次，见 `docs/adr/0007`）。`unit_tags.status` 因此有三态：`detected / confirmed / uncertain`，`retag --review` 按分差升序列出待人工核对的候选对。
+- 音频向量 = 各窗口向量的均值再 L2 归一化；向量口径键含窗口策略（`模型@window30x4`），**换 `max_seconds` / `max_windows` 后必须跑一次 `retag --refresh-embeddings` 重算**，否则 `retag` 会直接报错（防止"没有向量→没有标签→覆盖旧标签"把库清空）。
 - 音频默认整首一个单元；`audio.segmentation.enabled: true` 后按静音切段（音效合集适用）。
 - 未装 `[audio]` 依赖时自动降级为纯 DSP，不报错。
+
+#### 音频用途（Role）与素材清单
+
+素材进编排前缺的是**用途**：一条 2 秒提示音和一段 3 分钟铺底都能命中「欢快」，但只有后者能铺满一个场景。用途分 `music/sfx/ambience/transition/speech`，落在 `units.audio_role` 等列，**由音频内容判定、不看文件名**（素材名常是 `48K_1874446514.m4a`）：
+
+```bash
+# 解析入口只有 analyze 一个: 新素材 analyze 从文件全量解析; 已入库素材重算语义用 retag
+semantic-video analyze <路径/目录/库内id>   # 全量解析(DSP + 语义 + 向量 + 入库)
+semantic-video retag                    # 从库内向量重算标签 + 判定用途(不解码短素材, 秒级)
+semantic-video retag --dry-run          # 只看分布，不写库
+semantic-video retag --review           # 只列待人工核对的候选对(不写库)
+semantic-video retag --set 12=music     # 人工改判(role_source='user', 机器重跑不覆盖)
+semantic-video retag --refresh-embeddings  # 换窗口口径后重算向量
+semantic-video catalog                 # 全库素材清单 JSON(用途/响度/usable/loopable/tags)
+semantic-video catalog --format csv    # 同样内容的人读一览
+semantic-video organize                 # 出整理计划(dry-run)
+semantic-video organize --apply         # 按用途移动源文件 + 同步库内路径(可 --rollback)
+```
+
+`analyze` 与 `retag` 的分工是**文件 vs 库**：analyze 会重新解码/DSP/入库（对已入库素材是原地更新，人工标签、人工用途、人工描述都不会被覆盖）；retag 只重跑「向量 → 标签/用途/描述」，换词库、调阈值、核对 `uncertain` 时用它。旧命令 `audio-role`（→ `retag`）与 `audio-tag`（→ `analyze <id>`）仍可用，会提示改名。
+
+判定带闸门：分数低或前两名差距小的进 `review/` 目录，人工听完再 `--set` 改判。CLAP 是对比检索模型而非听音理解模型，`音效 vs 转场` 是最弱的一对，所以闸门不是可选项；升级门槛写在 `docs/adr/0003`。
+
+`catalog` 输出的 `usable` 是去掉淡入/淡出后的可用区间，`loopable` 是启发式结论（判据随值一起输出，`loopable_rule`），两者都只由已入库的 DSP 数值推导，不再解码音频。
+
+#### 对外契约：把 CLAP 中间产物交给下游
+
+下游要用「故事文本找配乐」时，**不需要再装一套 CLAP**（重复下载权重、重复推理、两边升级必然漂移）。已算好的东西直接开放出来：
+
+```bash
+semantic-video audio-embed                                  # -> output/audio-embeddings.{npz,json}
+semantic-video audio-encode --text "rainy night, thunder"    # 文本向量，直接打到 stdout
+semantic-video audio-encode --texts-file story.txt --out t.json
+```
+
+三份产物构成契约：
+
+| 文件 | 内容 |
+|---|---|
+| `catalog.json` | 每条素材的用途/时长/响度/`usable`/`loopable`/标签（人筛选） |
+| `audio-embeddings.npz` | `unit_ids`(N×int64) + `vectors`(N×512 float32，已 L2 归一化)（机器匹配） |
+| `audio-embeddings.json` | `model` / `model_version` / `dim` / `normalized` + `units[i]` 逐条元信息（路径/用途/标签） |
+
+三条硬约定（写进 manifest，下游据此校验）：
+
+1. **向量已 L2 归一化**（`normalized: true`，float32），余弦相似度 = 点积，范围 `[-1, 1]`；
+2. **`model` + `model_version` 是唯一兼容键**，两者都一致才能比较；混版本时 manifest 的 `skipped` 会写明；
+3. **文本塔必须是同一个 CLAP** —— 普通句向量（sentence-transformers / OpenAI embedding）不在这个空间里，混用得到的相似度没有意义。
+
+下游消费只需要（不需要 torch）：
+
+```python
+import json, numpy as np
+npz = np.load("audio-embeddings.npz")
+ids, vec = npz["unit_ids"], npz["vectors"]          # (97, 512) 已归一化
+q = np.array(json.load(open("text-embeddings.json"))["vectors"][0]["vector"], dtype=np.float32)
+rank = np.argsort(-(vec @ q))[:10]                   # 点积即余弦
+```
+
+**语言很关键（实测）**：CLAP 的文本塔是英文语料训练的。同一个查询「雨夜雷声」用中文写成 `雨夜，主角推开门，雷声滚过`，top1 命中 `nokia-resurrection`（0.45）；写成 `rainy night, thunder and wind` 则正确命中 `mixkit-light-rain-loop`（0.49）。所以故事文本请**翻成英文再编码**（或用英文关键词），中文直接查会明显退化。这也是拒绝「让下游用通用文本 embedding 代替」的实证理由，见 `docs/adr/0004`。
 
 ### 图片：VLM 语义 + OCR 双通道
 
@@ -75,9 +140,16 @@ assets ──< units ──< unit_tags >── tags
 | 色调 | `暖调` / `冷调` | 经典 CV |
 | 运镜 | `固定/推/拉/摇移/手持` | 经典 CV（视频光流） |
 | 动态 | `打斗/运动/静止` | 经典 CV（视频帧差） |
-| 情绪 | `温馨/紧张/悲伤/欢快/压抑/神秘/浪漫/宁静/热闹/孤独/恐怖/冷峻` | Qwen2.5-VL |
-| 音频类型 | `背景音乐/音效/环境音/人声/旁白` | CLAP（零样本） |
-| 节奏 | `快节奏` / `慢速` | CLAP（BPM 只作为数值特征与描述，不单独造标签） |
+| 情绪 | `温馨/紧张/悲伤/欢快/压抑/神秘/浪漫/宁静/热闹/孤独/恐怖/冷峻` | Qwen2.5-VL（视频/图片）/ CLAP（音频） |
+| 音频·用途 | `背景音乐/音效/环境音/人声/旁白` | CLAP（零样本，同时驱动 `units.audio`） |
+| 音频·来源 | `雨声/风声/雷声/海浪/鸟鸣/城市噪音/机械声/火焰声/人群` | CLAP |
+| 音频·事件 | `撞击/爆炸/脚步声/呼啸/滴水/摩擦/振铃/按键/翻页/掌声/关门声/提示音/汽车驶过` | CLAP |
+| 音频·乐器 | `钢琴/吉他/弦乐/铜管/鼓点/贝斯/合成器/合唱` | CLAP |
+| 音频·风格 | `影视配乐/电子乐/古典/爵士/摇滚/氛围` | CLAP |
+| 音频·质感 | `金属感/空灵/厚重/尖锐/失真/颗粒感` | CLAP |
+| 音频·节奏 | `快节奏/慢速/规律脉冲/稀疏/强烈` | CLAP（BPM 只作为数值特征与描述，不单独造标签） |
+| 音频·结构 | `循环/渐入/渐出/爆发/衰减` | CLAP |
+| 音频·人声特征 | `对话/歌唱/耳语/喊叫/笑声` | CLAP |
 | 事件 | `广告/博彩广告` | `scan-ads` 派生 |
 
 每个标签都记录来源与模型版本（`source/score/confidence/model_name/model_version`），人工标签（`source='user'`）不会被机器重跑覆盖。
@@ -121,7 +193,8 @@ semantic-video search 城市 --format json --out 城市.json
 
 # 增量补语义(可中断续跑; 图片直接读文件, 视频按时间取帧)
 semantic-video caption --limit 100
-semantic-video audio-tag bgm.mp3          # 重跑音频 CLAP 标签与向量
+semantic-video retag                      # 音频: 从库内向量重算标签/用途(不重解码)
+semantic-video analyze bgm.mp3            # 音频: 从文件全量重解析(也可 analyze <库内id>)
 
 # 浏览
 semantic-video thumbs                     # 视频中点帧 / 图片缩放 / 音频真实波形
@@ -154,10 +227,13 @@ audio:
     enabled: true             # 未装 [audio] 时自动跳过
     model: laion/clap-htsat-unfused
     device: auto              # mps 可用则 mps, 否则 cpu
-    top_k: 3
-    min_score: 0.10           # 余弦相似度阈值, 需按素材实测
     store_embeddings: true
-    labels: {背景音乐: background music soundtrack, 音效: sound effect impact}
+    # 标签按维度独立排名(维度名即 tags.category); 每维度自己的 top_k / 门槛
+    dimensions:
+      来源: {top_k: 2, min_score: 0.24, min_margin: 0.02}
+      乐器: {top_k: 2, min_score: 0.28, min_margin: 0.04}
+      情绪: {top_k: 2, min_score: 0.30, min_margin: 0.06}
+      # 全部维度与默认词库见 config.py 的 DEFAULT_CLAP_LABELS
 
 image:
   ocr: true
@@ -181,6 +257,10 @@ semantic-video/
 │   ├── pipeline.py             # 三个入口: process_video/process_audio/process_image
 │   ├── audio.py                # 音频 DSP(流式解码/谱特征/BPM/静音切段/波形)
 │   ├── clap.py                 # CLAP 零样本标签 + 音文向量检索(可选)
+│   ├── role.py                 # 音频用途判定(CLAP 向量驱动, 不依赖文件名)
+│   ├── catalog.py              # 素材清单导出(用途/usable/loopable/标签)
+│   ├── embedding.py            # CLAP 中间产物导出契约(音频向量/文本向量/模型版本)
+│   ├── organize.py             # 按用途整理源文件(同盘/manifest/回滚)
 │   ├── caption.py              # Qwen2.5-VL 视频/图片语义(可选)
 │   ├── ocr.py                  # macOS Vision OCR(包装 swift 源码)
 │   ├── events.py / ads.py      # 广告事件
@@ -202,6 +282,7 @@ semantic-video/
 
 - **语义与特征分离**：数值特征（亮度/BPM/响度…）可验证；语义描述只由 VLM/CLAP 产生。CLAP 分数是相似度，阈值要实测。
 - **中文检索是词汇匹配**，不是语义检索；CLAP 向量检索只覆盖音频（`search --audio-text`），不做跨模态图片/视频向量检索。
+- **音频用途是 CLAP 零样本判定的**，不是听音理解：`配乐 vs 音效` 通常可靠，`音效 vs 转场` 最弱。所以低分/低 margin 一律进 `review/`，以人工 `--set` 为准；要真正"听懂"需引入音频理解模型，但那与 ADR 0002 冲突，须先写 ADR 论证。
 - **音频 DSP 不含好用的节拍跟踪**：没有用 librosa，BPM 基于起音包络自相关；纯环境声/持续音不输出 BPM。自相关在半速/倍速处天然等强，用 `audio.dsp.tempo_prior_bpm`（默认 120）的对数正态先验做倍频取舍，先验只挑峰、不改测量周期。
 - **CLAP 需要额外依赖**（`[audio]`，约 1~2GB 权重），未安装时音频只有 DSP 特征与时长/响度描述。
 - 视频语义依赖 Qwen2.5-VL（mlx-vlm），很暗/高颗粒帧可能误判；OCR 依赖 macOS `swiftc`，缺失时图片只有语义描述。
