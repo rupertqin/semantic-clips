@@ -164,7 +164,7 @@ cd semantic-video
 python -m venv .venv && source .venv/bin/activate
 pip install -e .              # 核心依赖(numpy/opencv/scenedetect/PyYAML)
 pip install -e ".[dev]"       # 测试
-pip install -e ".[caption]"   # 视频/图片语义(mlx-vlm + Qwen2.5-VL ~2GB, Apple Silicon)
+pip install -e ".[caption]"   # 视频/图片语义(mlx-vlm + Qwen2.5-VL ~2GB, 需 torch/torchvision, Apple Silicon)
 pip install -e ".[audio]"     # CLAP 音频标签/向量检索(torch + transformers, 可选)
 ```
 

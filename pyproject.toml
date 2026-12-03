@@ -17,8 +17,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-caption = ["mlx-vlm>=0.1.0"]  # Apple Silicon 专用(MLX), 切片/图片语义(描述/情绪/景别/内容)
-audio = ["torch>=2.0", "transformers>=4.40"]  # CLAP 零样本音频标签与音文向量(可选)
+# caption 需要 torch/torchvision: transformers 的 AutoProcessor 会顺带实例化
+# Qwen2VLVideoProcessor, 缺 torch 直接 ImportError(即使只处理图片)。
+# transformers 必须 <5: 5.x 起图片加载会被这个 video processor 拦住。
+caption = [
+    "mlx-vlm>=0.3.9,<0.4",
+    "transformers>=4.40,<5",
+    "torch>=2.0",
+    "torchvision>=0.20",
+]  # Apple Silicon 专用(MLX), 切片/图片语义(描述/情绪/景别/内容)
+audio = ["torch>=2.0", "transformers>=4.40,<5"]  # CLAP 零样本音频标签与音文向量(可选)
 dev = ["pytest>=7.0"]
 
 [project.scripts]
