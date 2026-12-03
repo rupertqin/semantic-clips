@@ -17,19 +17,16 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
-from .config import CaptionConfig
+from .config import MOOD_LABELS, SHOT_SCALE_LABELS, CaptionConfig, build_caption_prompt
 from .features import _read_at
 from .models import MediaUnit
 
 log = logging.getLogger(__name__)
 
-# 合法的景别标签(与 db DEFAULT_TAGS 一致)
-SHOT_SCALES = {"特写", "近景", "中景", "全景", "空镜"}
-# 合法的情绪标签(与 db DEFAULT_TAGS 情绪类别一致, 有序便于子串匹配)
-MOOD_ORDERED = [
-    "温馨", "紧张", "悲伤", "欢快", "压抑", "神秘", "浪漫",
-    "宁静", "热闹", "孤独", "恐怖", "冷峻",
-]
+# 词表唯一来源在 config.py(prompt / 解析 / 标签字典共用), 这里只做形状转换。
+# 情绪保持声明顺序: 子串匹配命中多个时按顺序取前 2 个(与初版行为一致)。
+SHOT_SCALES = set(SHOT_SCALE_LABELS)
+MOOD_ORDERED = list(MOOD_LABELS)
 MOOD_TAGS = set(MOOD_ORDERED)
 # 内容主体规范类别 + 常见同义词归一(保证内容标签可检索、不碎片化)
 CONTENT_CANONICAL = {
@@ -55,6 +52,9 @@ class CaptionResult:
     mood: list[str] = field(default_factory=list)   # 情绪标签(1~2 个)
     shot_scale: str = ""                             # 景别
     content: str = ""                                # 内容主体类别
+    # 原始输出(逐帧拼接)与是否撞上 max_tokens —— --dump 与质量排查用
+    raw: str = ""
+    truncated: bool = False
 
 
 def model_version() -> str:
@@ -87,21 +87,33 @@ def load_model(mcfg: CaptionConfig) -> Optional[dict[str, Any]]:
 
 def _generate(
     model_pack: dict[str, Any], image_path: str, mcfg: CaptionConfig
-) -> str:
-    """对单帧图片生成原始文本。"""
+) -> tuple[str, bool]:
+    """对单帧图片生成原始文本; 返回 ``(文本, 是否撞上 max_tokens)``。
+
+    截断必须能被上层看到: 输出逼近上限时, **按行序写在最后面的字段最先丢**,
+    只看文本内容发现不了。
+    """
     from mlx_vlm import generate
     from mlx_vlm.prompt_utils import apply_chat_template
 
     model = model_pack["model"]
     processor = model_pack["processor"]
+    prompt_text = mcfg.prompt or build_caption_prompt()
     prompt = apply_chat_template(
-        processor, config=model.config, prompt=mcfg.prompt, num_images=1
+        processor, config=model.config, prompt=prompt_text, num_images=1
     )
     started = time.time()
     result = generate(
         model, processor, prompt, image=image_path, max_tokens=mcfg.max_tokens
     )
     text = (result.text or "").strip()
+    gen_tokens = int(getattr(result, "generation_tokens", 0) or 0)
+    truncated = bool(mcfg.max_tokens) and gen_tokens >= int(mcfg.max_tokens)
+    if truncated:
+        log.warning(
+            "VLM 输出撞上 max_tokens=%d(%d tok), 末尾字段可能已被截断: %s",
+            mcfg.max_tokens, gen_tokens, image_path,
+        )
     # 关键指标: 生成 token 数与速度。若生成 token 数贴着 max_tokens 上限, 说明模型
     # 在字段之后继续编造, 调小 caption.max_tokens 能直接省时间。
     if log.isEnabledFor(logging.DEBUG):
@@ -114,7 +126,7 @@ def _generate(
             f"{getattr(result, 'generation_tps', 0):.1f}",
             mcfg.max_tokens,
         )
-    return text
+    return text, truncated
 
 
 def _clean(v: str) -> str:
@@ -123,11 +135,15 @@ def _clean(v: str) -> str:
 
 
 def _parse(text: str) -> CaptionResult:
-    """把 Qwen 的七行输出解析为结构化结果(容忍行序/标点/多余内容)。"""
+    """把 Qwen 的分行输出解析为结构化结果(容忍行序/标点/多余内容)。
+
+    描述只保留 场景/人物/动作/叙事 四行 —— 这是与下游 genVideo 的稳定契约。
+    """
     fields: dict[str, str] = {}
+    keys = ("场景", "人物", "动作", "叙事", "情绪", "景别", "内容")
     for line in text.splitlines():
         line = line.strip()
-        for key in ("场景", "人物", "动作", "叙事", "情绪", "景别", "内容"):
+        for key in keys:
             m = re.match(rf"{key}\s*[:：]\s*(.+)$", line)
             if m:
                 fields[key] = _clean(m.group(1))
@@ -181,6 +197,7 @@ def _describe_frames(
     """对若干帧逐帧生成语义并合并(描述拼接、标签取并集)。"""
     merged = CaptionResult()
     seen_desc: list[str] = []
+    raws: list[str] = []
     tmp_path = ""
     try:
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as fh:
@@ -189,9 +206,11 @@ def _describe_frames(
             frame = _resize_for_model(frame, mcfg.image_size)
             if not cv2.imwrite(tmp_path, frame):
                 continue
-            txt = _generate(model_pack, tmp_path, mcfg)
+            txt, truncated = _generate(model_pack, tmp_path, mcfg)
+            merged.truncated = merged.truncated or truncated
             if not txt:
                 continue
+            raws.append(txt)
             r = _parse(txt)
             if r.description:
                 seen_desc.append(r.description)
@@ -209,6 +228,7 @@ def _describe_frames(
             except OSError:
                 pass
     merged.description = " / ".join(seen_desc)
+    merged.raw = "\n---\n".join(raws)
     return merged
 
 

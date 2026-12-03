@@ -63,3 +63,18 @@ def test_nested_sections():
 def test_nested_sections_ignore_unknown():
     c = Config.from_dict({"audio": {"dsp": {"nope": 1}, "nope": 2}})
     assert c.audio.dsp.n_fft == 2048
+
+
+def test_caption_prompt_and_tag_dict_share_one_vocab():
+    """prompt / 解析器 / 标签字典必须同源, 否则加词只改一处会漂移。"""
+    from semantic_video.config import MOOD_LABELS, SHOT_SCALE_LABELS, build_caption_prompt
+    from semantic_video.db import DEFAULT_TAGS
+
+    prompt = build_caption_prompt()
+    assert all(m in prompt for m in MOOD_LABELS)
+    assert all(s in prompt for s in SHOT_SCALE_LABELS)
+    assert "中性" in prompt          # 没有退路模型只会硬挑强情绪
+
+    categories = dict(DEFAULT_TAGS)
+    assert categories["中性"] == "情绪"
+    assert categories["空镜"] == "景别"

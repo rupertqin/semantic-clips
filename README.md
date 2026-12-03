@@ -193,6 +193,10 @@ semantic-video search 城市 --format json --out 城市.json
 
 # 增量补语义(可中断续跑; 图片直接读文件, 视频按时间取帧)
 semantic-video caption --limit 100
+# 重跑已有机器描述(换 prompt/词表后重建): 整体替换 vlm 标签, 人工描述不动
+semantic-video caption --redo --sample 100 --dump output/caption_probe.jsonl
+# 只重跑候选池里的单元(增量实验, 不必全库)
+semantic-video caption --redo --ids-file candidates.txt --dump output/caption_pool.jsonl
 semantic-video retag                      # 音频: 从库内向量重算标签/用途(不重解码)
 semantic-video analyze bgm.mp3            # 音频: 从文件全量重解析(也可 analyze <库内id>)
 

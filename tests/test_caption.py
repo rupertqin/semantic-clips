@@ -37,8 +37,9 @@ def test_generate_returns_raw_text(monkeypatch):
 
     pack = {"model": _FakeModel(), "processor": object()}
     cfg = CaptionConfig()
-    out = _generate(pack, "/tmp/x.jpg", cfg)
+    out, truncated = _generate(pack, "/tmp/x.jpg", cfg)
     assert "场景" in out and "叙事" in out
+    assert truncated is False            # 假结果没有 generation_tokens, 不判截断
     assert captured["image"] == "/tmp/x.jpg"
     assert captured["max_tokens"] == cfg.max_tokens
 
@@ -102,6 +103,12 @@ def test_parse_content_synonym_normalization():
     assert _parse("内容：随便什么词").content == ""  # 未知词丢弃
 
 
+def test_parse_neutral_mood():
+    """「中性」是退路: 没有明显情绪的镜头不该被硬塞一个强情绪。"""
+    r = _parse("情绪：中性")
+    assert r.mood == ["中性"]
+
+
 def test_parse_empty_text():
     r = _parse("")
     assert r.description == ""
@@ -131,7 +138,10 @@ def test_scene_description_reuses_frames_without_seek(monkeypatch):
         raise AssertionError("不应回退到 _read_at")
 
     monkeypatch.setattr(caption, "_read_at", _boom)
-    monkeypatch.setattr(caption, "_generate", lambda *a, **k: "场景：森林\n人物：无\n动作：无\n叙事：无")
+    monkeypatch.setattr(
+        caption, "_generate",
+        lambda *a, **k: ("场景：森林\n人物：无\n动作：无\n叙事：无", False),
+    )
 
     scene = MediaUnit(index=0, start_time=0.0, end_time=10.0, frame_start=0, frame_end=240)
     samples = [(0.0, _frame(10)), (5.0, _frame(20)), (10.0, _frame(30))]
@@ -151,7 +161,10 @@ def test_scene_description_falls_back_to_seek_when_gap_too_large(monkeypatch):
         return _frame(99)
 
     monkeypatch.setattr(caption, "_read_at", _read)
-    monkeypatch.setattr(caption, "_generate", lambda *a, **k: "场景：草地\n人物：无\n动作：无\n叙事：无")
+    monkeypatch.setattr(
+        caption, "_generate",
+        lambda *a, **k: ("场景：草地\n人物：无\n动作：无\n叙事：无", False),
+    )
 
     scene = MediaUnit(index=0, start_time=0.0, end_time=60.0, frame_start=0, frame_end=1440)
     samples = [(0.0, _frame(10)), (59.0, _frame(20))]  # 离中点 30s 太远

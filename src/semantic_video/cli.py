@@ -6,6 +6,7 @@ import glob
 import json
 import logging
 import os
+import random
 import shutil
 import sys
 import tempfile
@@ -71,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--content", help="按内容分类过滤: talking_head/title_card/text_overlay/b_roll")
     p.add_argument("--min-duration", type=float, help="最短时长(秒)")
     p.add_argument("--max-duration", type=float, help="最长时长(秒)")
-    p.add_argument("--limit", type=int, help="search 返回条数上限")
+    p.add_argument("--limit", type=int, help="search 返回条数上限 / caption 最多处理条数")
     # 广告事件(Release 2)
     p.add_argument("--exclude-ads", action="store_true", help="排除落在广告事件内的单元")
     p.add_argument("--status", help="events/label: 事件状态 detected/needs_review/confirmed/rejected")
@@ -80,6 +81,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-vlm", action="store_true", help="scan-ads: 跳过 VLM 复核")
     p.add_argument("--max-keyframes", type=int, help="scan-ads: 单资产最多处理的关键帧数")
     p.add_argument("--force", action="store_true", help="thumbs: 重新生成已有缩略图")
+    # caption 重跑(换 prompt / 词表后重建; 也可只跑候选池里的若干单元)
+    p.add_argument(
+        "--redo", action="store_true",
+        help="caption: 重跑已有机器描述(整体替换 vlm 标签, 人工描述不动)",
+    )
+    p.add_argument("--ids", help="caption: 只跑指定单元 id, 逗号分隔, 如 12,34")
+    p.add_argument("--ids-file", help="caption: 从文件读单元 id(逗号/换行分隔)")
+    p.add_argument(
+        "--sample", type=int, metavar="N",
+        help="caption: 从候选里随机抽 N 条(固定种子, 可复现; 避免只试到同一部片)",
+    )
+    p.add_argument(
+        "--dump", metavar="FILE",
+        help="caption: 逐条把原始输出写成 jsonl(核对 prompt/截断, 便于人工抽查)",
+    )
     p.add_argument("-y", "--yes", action="store_true", help="delete: 跳过确认直接删除")
     p.add_argument("--no-caption", action="store_true", help="analyze: 跳过语义描述(快几十倍)")
     p.add_argument(
@@ -691,16 +707,54 @@ def _cmd_events(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def _caption_ids(args: argparse.Namespace) -> list[int]:
+    """``--ids`` / ``--ids-file`` -> 单元 id 列表(逗号/空白/换行都能分)。"""
+    raw: list[str] = []
+    if args.ids:
+        raw.extend(args.ids.replace("\n", ",").split(","))
+    if args.ids_file:
+        try:
+            with open(args.ids_file, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    raw.extend(line.replace("\n", ",").split(","))
+        except OSError as exc:
+            print(f"读不到 --ids-file: {exc}", file=sys.stderr)
+            return []
+    ids: list[int] = []
+    for token in raw:
+        for chunk in token.split():
+            if chunk.isdigit():
+                ids.append(int(chunk))
+    return list(dict.fromkeys(ids))
+
+
 def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
     """给缺描述的单元增量补语义(可中断续跑: 每条写完就入库)。
 
     视频按时间取帧、图片直接读文件; 音频的描述由 DSP/CLAP 模板生成, 不在此处理。
+
+    ``--redo`` 重跑已有机器描述(换 prompt/词表后重建), 用 ``replace_tags_by_source``
+    整体替换 ``vlm`` 标签 —— 只 add 不删会让新旧两套情绪标签并存, 分布反而更糟。
     """
     import cv2
 
     from . import caption as captionmod
-    from .pipeline import _fmt_duration
+    from .pipeline import _fmt_duration, _vlm_hits
     from .models import MediaUnit
+
+    if args.ids_file and not os.path.exists(args.ids_file):
+        print(f"读不到 --ids-file: {args.ids_file}", file=sys.stderr)
+        return 1
+    ids = _caption_ids(args)
+    if args.ids_file and not ids:
+        print(f"--ids-file 没解析出任何单元 id: {args.ids_file}", file=sys.stderr)
+        return 1
+
+    dump_fh = None
+    if args.dump:
+        dump_dir = os.path.dirname(os.path.abspath(args.dump))
+        os.makedirs(dump_dir, exist_ok=True)
+        dump_fh = open(args.dump, "w", encoding="utf-8")
 
     with dbmod.Database(dbmod.db_path(cfg)) as db:
         asset_id = None
@@ -708,20 +762,36 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
             asset_id = db.resolve_asset(args.inputs[0])
             if asset_id is None:
                 print(f"未找到资产: {args.inputs[0]}", file=sys.stderr)
+                if dump_fh:
+                    dump_fh.close()
                 return 1
-        rows = db.units_without_description(asset_id, limit=args.limit or 0)
+        rows = db.units_for_caption(
+            asset_id, redo=bool(args.redo), ids=ids or None, limit=args.limit or 0
+        )
         rows = [r for r in rows if r.get("asset_kind") != KIND_AUDIO]
+        if args.sample and args.sample < len(rows):
+            # 固定种子: 同一份候选池抽到的永远是同一批, 便于前后对比 prompt 改动
+            picked = random.Random(0).sample(rows, int(args.sample))
+            rows = sorted(picked, key=lambda r: (r["asset_id"], r["idx"]))
         if not rows:
-            print("没有需要补描述的单元")
+            print("没有需要重跑描述的单元" if args.redo else "没有需要补描述的单元")
+            if dump_fh:
+                dump_fh.close()
             return 0
-        log.info("待补描述: %d 个单元", len(rows))
+        log.info(
+            "%s: %d 个单元 (prompt=%s, max_tokens=%d)",
+            "重跑描述" if args.redo else "待补描述", len(rows),
+            "内置" if not cfg.caption.prompt else "配置覆盖", cfg.caption.max_tokens,
+        )
         model_pack = captionmod.load_model(cfg.caption)
         if model_pack is None:
             print("语义模型不可用, 先用 analyze 确认 mlx-vlm 可加载", file=sys.stderr)
+            if dump_fh is not None:
+                dump_fh.close()
             return 1
 
         started = time.time()
-        done = skipped = 0
+        done = skipped = truncated = 0
         cap = None
         current: Optional[int] = None
         try:
@@ -745,28 +815,53 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
                         end_time=row["end_time"],
                     )
                     res = captionmod.scene_description(cap, unit, fps, model_pack, cfg.caption)
+                if res.truncated:
+                    truncated += 1
                 if not res.description:
                     skipped += 1
                 else:
                     db.update_unit_description(
                         int(row["id"]), res.description, source="vlm", model=cfg.caption.model
                     )
-                    extra = list(res.mood)
-                    if res.shot_scale:
-                        extra.append(res.shot_scale)
-                    if res.content:
-                        extra.append(res.content)
-                    if extra:
-                        db.add_unit_tags(int(row["id"]), extra, source="vlm", sync=True)
+                    # 整体替换 vlm 标签: 只 add 会让旧词表(孤独/紧张/神秘)残留,
+                    # 新旧并存会让分布更集中, 等于白跑。
+                    db.replace_tags_by_source(
+                        int(row["id"]), "vlm", _vlm_hits(res, cfg),
+                        model_name=cfg.caption.model,
+                        model_version=captionmod.model_version(),
+                        sync=True,
+                    )
                     done += 1
+                if dump_fh is not None:
+                    dump_fh.write(json.dumps({
+                        "unit_id": int(row["id"]),
+                        "asset_id": int(row["asset_id"]),
+                        "asset": row.get("asset_name"),
+                        "idx": int(row["idx"]),
+                        "start": row["start_time"],
+                        "end": row["end_time"],
+                        "model": cfg.caption.model,
+                        "image_size": cfg.caption.image_size,
+                        "truncated": res.truncated,
+                        "raw": res.raw,
+                        "parsed": {
+                            "description": res.description,
+                            "mood": res.mood,
+                            "shot_scale": res.shot_scale,
+                            "content": res.content,
+                        },
+                    }, ensure_ascii=False) + "\n")
+                    dump_fh.flush()
                 if n % 10 == 0 or n == len(rows):
                     db.commit()
                     elapsed = time.time() - started
                     eta = elapsed / n * (len(rows) - n)
                     log.info(
-                        "补描述 %d/%d (%.0f%%) 已用 %s, 预计还需 %s",
+                        "%s %d/%d (%.0f%%) 已用 %s, 预计还需 %s%s",
+                        "重跑描述" if args.redo else "补描述",
                         n, len(rows), 100.0 * n / len(rows),
                         _fmt_duration(elapsed), _fmt_duration(eta),
+                        f", 截断 {truncated}" if truncated else "",
                     )
         except KeyboardInterrupt:
             log.warning("已中断; 已完成的描述都已入库, 再次运行会从中断处继续")
@@ -774,7 +869,12 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
             if cap is not None:
                 cap.release()
             db.commit()
-    print(f"补描述完成: 新增 {done} 个, 跳过 {skipped} 个")
+            if dump_fh is not None:
+                dump_fh.close()
+    print(
+        f"{'重跑' if args.redo else '补'}描述完成: 更新 {done} 个, "
+        f"跳过 {skipped} 个, 截断 {truncated} 个"
+    )
     return 0
 
 

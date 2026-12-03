@@ -45,16 +45,23 @@ def _ensure_clap_model(cfg: Config, model_pack: Any) -> Optional["clap.ClapPack"
 
 
 def _vlm_hits(res: caption.CaptionResult, cfg: Config) -> list[TagHit]:
-    """VLM 输出的情绪/景别/内容 -> 带来源的标签。"""
-    names = list(res.mood)
+    """VLM 输出的情绪/景别/内容 -> 带来源与类别的标签。
+
+    ``category`` 显式给: 词表里新增、预置字典里还没有的词, 不带类别会被 db
+    归到「其他」, 之后按维度过滤就找不到它们。
+    """
+    pairs: list[tuple[str, str]] = [(m, "情绪") for m in res.mood]
     if res.shot_scale:
-        names.append(res.shot_scale)
+        pairs.append((res.shot_scale, "景别"))
     if res.content:
-        names.append(res.content)
+        pairs.append((res.content, "内容"))
     version = caption.model_version()
     return [
-        TagHit(name=n, source="vlm", model_name=cfg.caption.model, model_version=version)
-        for n in names
+        TagHit(
+            name=n, source="vlm", category=category,
+            model_name=cfg.caption.model, model_version=version,
+        )
+        for n, category in pairs
     ]
 
 

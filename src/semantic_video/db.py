@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from . import search as searchmod
-from .config import DEFAULT_CLAP_LABELS, Config
+from .config import DEFAULT_CLAP_LABELS, MOOD_LABELS, SHOT_SCALE_LABELS, Config
 from .models import AssetInfo, MediaUnit, TagHit, UnitFeatures, UnitResult
 
 log = logging.getLogger(__name__)
@@ -262,9 +262,8 @@ _ADDED_COLUMNS: dict[str, dict[str, str]] = {
 _DEFAULT_TAGS = [
     # 字幕
     ("有字幕", "字幕"), ("无字幕", "字幕"),
-    # 景别
-    ("特写", "景别"), ("近景", "景别"), ("中景", "景别"),
-    ("全景", "景别"), ("空镜", "景别"),
+    # 景别: 与 config.SHOT_SCALE_LABELS 同源
+    *((s, "景别") for s in SHOT_SCALE_LABELS),
     # 内容
     ("人物", "内容"), ("风景", "内容"), ("静物", "内容"), ("文字", "内容"),
     ("动物", "内容"), ("美食", "内容"), ("建筑", "内容"), ("城市", "内容"),
@@ -279,10 +278,8 @@ _DEFAULT_TAGS = [
     ("摇移", "运镜"), ("手持", "运镜"),
     # 动态
     ("运动", "动态"), ("打斗", "动态"), ("舞蹈", "动态"), ("静止", "动态"),
-    # 情绪(Qwen2.5-VL 生成)
-    ("温馨", "情绪"), ("紧张", "情绪"), ("悲伤", "情绪"), ("欢快", "情绪"),
-    ("压抑", "情绪"), ("神秘", "情绪"), ("浪漫", "情绪"), ("宁静", "情绪"),
-    ("热闹", "情绪"), ("孤独", "情绪"), ("恐怖", "情绪"), ("冷峻", "情绪"),
+    # 情绪(Qwen2.5-VL 生成): 与 config.MOOD_LABELS 同源
+    *((m, "情绪") for m in MOOD_LABELS),
     # 其他
     ("转场", "镜头"),
     # 事件(广告检测写入)
@@ -932,6 +929,50 @@ class Database:
         if limit:
             parts.append(f"LIMIT {int(limit)}")
         return [dict(r) for r in self._conn.execute(" ".join(parts), params)]
+
+    def units_for_caption(
+        self,
+        asset_id: Optional[int] = None,
+        *,
+        redo: bool = False,
+        ids: Optional[Sequence[int]] = None,
+        limit: int = 0,
+    ) -> list[dict[str, Any]]:
+        """列出 caption 要处理的单元(视频/图片; 音频描述由 DSP 模板生成, 不在这里)。
+
+        ``redo=False`` 只补没有描述的(增量); ``redo=True`` 重跑**已有机器描述**的
+        单元 —— 人工描述(``description_source='user'``)永远排除, 不会被覆盖。
+        ``ids`` 用于只重跑候选池里的若干单元(增量实验), 不必全库重跑。
+        """
+        sql = [
+            """SELECT u.id, u.idx, u.start_time, u.end_time, u.duration, u.asset_id,
+                      u.description_at, u.description_source,
+                      a.kind AS asset_kind, a.path AS asset_path, a.name AS asset_name
+                 FROM units u JOIN assets a ON a.id = u.asset_id
+                WHERE a.kind != 'audio'"""
+        ]
+        params: list[Any] = []
+        if redo:
+            sql.append(
+                "AND u.description IS NOT NULL AND u.description != '' "
+                "AND COALESCE(u.description_source, '') != 'user'"
+            )
+        else:
+            sql.append(
+                "AND (u.description IS NULL OR u.description = '') "
+                "AND (u.description_source IS NULL OR u.description_source = '')"
+            )
+        if ids:
+            uniq = list(dict.fromkeys(int(i) for i in ids))
+            sql.append(f"AND u.id IN ({','.join('?' * len(uniq))})")
+            params.extend(uniq)
+        if asset_id is not None:
+            sql.append("AND u.asset_id = ?")
+            params.append(int(asset_id))
+        sql.append("ORDER BY u.asset_id, u.idx")
+        if limit:
+            sql.append(f"LIMIT {int(limit)}")
+        return [dict(r) for r in self._conn.execute(" ".join(sql), params)]
 
     def update_unit_description(
         self, unit_id: int, description: str, source: str = "vlm", model: str = ""

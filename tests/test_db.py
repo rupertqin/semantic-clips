@@ -460,3 +460,43 @@ def test_reanalyze_keeps_clip_path(tmp_path):
     db.replace_units(vid, [r])
     assert db.list_units(vid)[0]["clip_path"] == "/out/new.mp4"
     db.close()
+
+
+def test_units_for_caption_incremental_and_redo(tmp_path):
+    """caption 的两个口径: 增量只补缺描述, redo 只重跑机器描述(人工描述永远排除)。"""
+    db = Database(str(tmp_path / "cap.db"))
+    vid = db.upsert_asset(AssetInfo(path="/v/a.mp4", name="a.mp4", duration=6))
+    db.replace_units(vid, [_result(0, 0, 2), _result(1, 2, 4), _result(2, 4, 6)])
+    ids = [r["id"] for r in db.list_units(vid)]
+    db.update_unit_description(ids[0], "机器写的描述", source="vlm", model="m")
+    db.update_unit_description(ids[1], "人写的描述", source="user", model="m")
+
+    # 增量: 只有 idx2 没有描述
+    assert [r["idx"] for r in db.units_for_caption()] == [2]
+    # redo: 只有 idx0 是机器描述; idx1 人工不动, idx2 本来就没描述
+    assert [r["idx"] for r in db.units_for_caption(redo=True)] == [0]
+    # 候选池: 用 ids 限定, 且 user 描述仍然排除
+    rows = db.units_for_caption(redo=True, ids=ids)
+    assert [r["idx"] for r in rows] == [0]
+    # 音频资产不参与
+    aud = db.upsert_asset(AssetInfo(path="/v/a.m4a", name="a.m4a", kind="audio"))
+    db.replace_units(aud, [_result(0, 0, 2)])
+    assert all(r["asset_kind"] != "audio" for r in db.units_for_caption(redo=False))
+    db.close()
+
+
+def test_replace_tags_by_source_drops_stale_vlm_tags(tmp_path):
+    """换词表重跑必须整体替换 vlm 标签, 否则新旧情绪标签并存。"""
+    db = Database(str(tmp_path / "vlm.db"))
+    vid = db.upsert_asset(AssetInfo(path="/v/a.mp4", name="a.mp4", duration=2))
+    db.replace_units(vid, [_result(0, 0, 2, ["人物"])])
+    uid = db.list_units(vid)[0]["id"]
+    db.add_unit_tags(uid, ["孤独", "紧张"], source="vlm")
+    db.add_unit_tags(uid, ["我的标注"], source="user")
+
+    db.replace_tags_by_source(uid, "vlm", tag_hits(["中性"], source="vlm"))
+    names = {t["name"] for t in db.unit_tags_detail([uid])[uid]}
+    assert "孤独" not in names and "紧张" not in names
+    assert "中性" in names
+    assert "我的标注" in names          # 人工标签不受影响
+    db.close()

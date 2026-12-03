@@ -209,12 +209,15 @@ subshot:
   min_sub_length: 8.0         # 合并短于此秒数的子镜头
 
 # 切片语义(Qwen2.5-VL 一次生成 描述+情绪+景别+内容; 需 pip install mlx-vlm; 未装则自动跳过)
+# 词表与引导语是**唯一来源**在 src/semantic_video/config.py:
+#   MOOD_LABELS / SHOT_SCALE_LABELS -> build_caption_prompt()
+# 改词表请改常量, 不要在这里覆盖 prompt(否则 prompt 与解析器/标签字典会漂移)。
 caption:
   enabled: true
   model: mlx-community/Qwen2.5-VL-3B-Instruct-4bit
-  prompt: 请用中文分析这张图片，严格按以下七个字段各一行输出，每行不超过18字，不要多余解释：场景（地点/环境）；人物（有哪些人及特征，无则写无）；动作（正在发生什么）；叙事（这一幕在表达什么/氛围）；情绪（从温馨/紧张/悲伤/欢快/压抑/神秘/浪漫/宁静/热闹/孤独/恐怖/冷峻中选1-2个）；景别（从特写/近景/中景/全景/空镜中选一个）；内容（只从 人物/动物/建筑/风景/车辆/物品/文字 中选一个）。
+  prompt: ""                       # 留空 = 内置引导语; 仅实验性引导语才覆盖
   max_frames: 1
-  max_tokens: 200                  # 只是保险丝: 实测约 36 token 就自然停, 改大改小耗时不变
+  max_tokens: 320                  # 保险丝: 七字段实测 ~36 token; 撞上限会截掉末尾字段(会告警)
   image_size: 640                  # 实测 768->3.8s, 640->2.8s(视觉 token/prefill 更少)
   reuse_feature_frames: true   # 复用特征抽帧(采样含中点), caption 不再单独 seek(4K 约省 0.45s/clip)
   reuse_max_gap: 2.0           # 兜底: 最近采样帧与目标时刻偏差超过此值才回退精确 seek
