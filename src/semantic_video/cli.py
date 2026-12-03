@@ -99,6 +99,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-y", "--yes", action="store_true", help="delete: 跳过确认直接删除")
     p.add_argument("--no-caption", action="store_true", help="analyze: 跳过语义描述(快几十倍)")
     p.add_argument(
+        "--resume", action="store_true",
+        help="analyze: 断点续跑(checkpoint 里已算完的单元直接复用, 不重跑 VLM)",
+    )
+    p.add_argument(
         "--no-clap",
         action="store_true",
         help="analyze: 跳过 CLAP 音频标签(不加载模型/不下载权重, 只做 DSP 特征)",
@@ -266,7 +270,7 @@ def _cmd_analyze(args: argparse.Namespace, cfg: Config) -> int:
             # 批量时先打一行进度, 日志被重定向到文件后也能看出跑到哪了
             log.info("===== [%d/%d] %s =====", n, total, os.path.basename(p))
         try:
-            process_asset(p, cfg, caption_model, clap_model)
+            process_asset(p, cfg, caption_model, clap_model, resume=bool(args.resume))
         except FileNotFoundError as exc:
             # 路径被 shell/剪贴板改写(& 空格 括号 全角标点)时最常见
             log.error("%s", exc)
@@ -791,67 +795,79 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
             return 1
 
         started = time.time()
-        done = skipped = truncated = 0
+        done = skipped = truncated = failed = 0
         cap = None
         current: Optional[int] = None
         try:
             for n, row in enumerate(rows, 1):
-                if row.get("asset_kind") == KIND_IMAGE:
-                    res = captionmod.describe_image(row["asset_path"], model_pack, cfg.caption)
-                else:
-                    if row["asset_id"] != current:
-                        if cap is not None:
-                            cap.release()
-                        cap = cv2.VideoCapture(row["asset_path"])
-                        current = int(row["asset_id"])
-                        if not cap.isOpened():
-                            log.error("打不开视频(本视频的单元全部跳过): %s", row["asset_path"])
-                    if cap is None or not cap.isOpened():
+                try:
+                    if row.get("asset_kind") == KIND_IMAGE:
+                        res = captionmod.describe_image(
+                            row["asset_path"], model_pack, cfg.caption
+                        )
+                    else:
+                        if row["asset_id"] != current:
+                            if cap is not None:
+                                cap.release()
+                            cap = cv2.VideoCapture(row["asset_path"])
+                            current = int(row["asset_id"])
+                            if not cap.isOpened():
+                                log.error("打不开视频(本视频的单元全部跳过): %s", row["asset_path"])
+                        if cap is None or not cap.isOpened():
+                            skipped += 1
+                            continue
+                        fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+                        unit = MediaUnit(
+                            index=int(row["idx"]), start_time=row["start_time"],
+                            end_time=row["end_time"],
+                        )
+                        res = captionmod.scene_description(
+                            cap, unit, fps, model_pack, cfg.caption
+                        )
+                except Exception as exc:  # noqa: BLE001 - 一条坏数据不该毁掉几小时的活
+                    failed += 1
+                    res = None
+                    log.error("单元 %s 处理失败(跳过): %s", row.get("id"), exc)
+
+                if res is not None:
+                    if res.truncated:
+                        truncated += 1
+                    if not res.description:
                         skipped += 1
-                        continue
-                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
-                    unit = MediaUnit(
-                        index=int(row["idx"]), start_time=row["start_time"],
-                        end_time=row["end_time"],
-                    )
-                    res = captionmod.scene_description(cap, unit, fps, model_pack, cfg.caption)
-                if res.truncated:
-                    truncated += 1
-                if not res.description:
-                    skipped += 1
-                else:
-                    db.update_unit_description(
-                        int(row["id"]), res.description, source="vlm", model=cfg.caption.model
-                    )
-                    # 整体替换 vlm 标签: 只 add 会让旧词表(孤独/紧张/神秘)残留,
-                    # 新旧并存会让分布更集中, 等于白跑。
-                    db.replace_tags_by_source(
-                        int(row["id"]), "vlm", _vlm_hits(res, cfg),
-                        model_name=cfg.caption.model,
-                        model_version=captionmod.model_version(),
-                        sync=True,
-                    )
-                    done += 1
-                if dump_fh is not None:
-                    dump_fh.write(json.dumps({
-                        "unit_id": int(row["id"]),
-                        "asset_id": int(row["asset_id"]),
-                        "asset": row.get("asset_name"),
-                        "idx": int(row["idx"]),
-                        "start": row["start_time"],
-                        "end": row["end_time"],
-                        "model": cfg.caption.model,
-                        "image_size": cfg.caption.image_size,
-                        "truncated": res.truncated,
-                        "raw": res.raw,
-                        "parsed": {
-                            "description": res.description,
-                            "mood": res.mood,
-                            "shot_scale": res.shot_scale,
-                            "content": res.content,
-                        },
-                    }, ensure_ascii=False) + "\n")
-                    dump_fh.flush()
+                    else:
+                        db.update_unit_description(
+                            int(row["id"]), res.description,
+                            source="vlm", model=cfg.caption.model,
+                        )
+                        # 整体替换 vlm 标签: 只 add 会让旧词表(孤独/紧张/神秘)残留,
+                        # 新旧并存会让分布更集中, 等于白跑。
+                        db.replace_tags_by_source(
+                            int(row["id"]), "vlm", _vlm_hits(res, cfg),
+                            model_name=cfg.caption.model,
+                            model_version=captionmod.model_version(),
+                            sync=True,
+                        )
+                        done += 1
+                    if dump_fh is not None:
+                        dump_fh.write(json.dumps({
+                            "unit_id": int(row["id"]),
+                            "asset_id": int(row["asset_id"]),
+                            "asset": row.get("asset_name"),
+                            "idx": int(row["idx"]),
+                            "start": row["start_time"],
+                            "end": row["end_time"],
+                            "model": cfg.caption.model,
+                            "image_size": cfg.caption.image_size,
+                            "truncated": res.truncated,
+                            "raw": res.raw,
+                            "parsed": {
+                                "description": res.description,
+                                "mood": res.mood,
+                                "shot_scale": res.shot_scale,
+                                "content": res.content,
+                            },
+                        }, ensure_ascii=False) + "\n")
+                        dump_fh.flush()
                 if n % 10 == 0 or n == len(rows):
                     db.commit()
                     elapsed = time.time() - started
@@ -861,7 +877,10 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
                         "重跑描述" if args.redo else "补描述",
                         n, len(rows), 100.0 * n / len(rows),
                         _fmt_duration(elapsed), _fmt_duration(eta),
-                        f", 截断 {truncated}" if truncated else "",
+                        "".join([
+                            f", 截断 {truncated}" if truncated else "",
+                            f", 失败 {failed}" if failed else "",
+                        ]),
                     )
         except KeyboardInterrupt:
             log.warning("已中断; 已完成的描述都已入库, 再次运行会从中断处继续")
@@ -873,7 +892,7 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
                 dump_fh.close()
     print(
         f"{'重跑' if args.redo else '补'}描述完成: 更新 {done} 个, "
-        f"跳过 {skipped} 个, 截断 {truncated} 个"
+        f"跳过 {skipped} 个, 失败 {failed} 个, 截断 {truncated} 个"
     )
     return 0
 

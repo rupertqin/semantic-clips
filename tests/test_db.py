@@ -500,3 +500,22 @@ def test_replace_tags_by_source_drops_stale_vlm_tags(tmp_path):
     assert "中性" in names
     assert "我的标注" in names          # 人工标签不受影响
     db.close()
+
+
+def test_replace_units_batch_prune_false_keeps_unprocessed(tmp_path):
+    """批量检查点写入: 只写这批, 不能把还没跑到的单元当「已删除」清掉。"""
+    db = Database(str(tmp_path / "batch.db"))
+    vid = db.upsert_asset(AssetInfo(path="/v/a.mp4", name="a.mp4", duration=6))
+    results = [_result(0, 0, 2), _result(1, 2, 4), _result(2, 4, 6)]
+    db.replace_units(vid, results)
+
+    db.replace_units(vid, results[:1], prune=False)      # 只写第一个
+    rows = db.list_units(vid)
+    assert len(rows) == 3                                # 另外两个还在
+    assert [r["idx"] for r in rows] == [0, 1, 2]         # idx 没有停在负区
+
+    db.replace_units(vid, results[:2], prune=True)       # 收尾: 少了一个就删掉
+    rows = db.list_units(vid)
+    assert len(rows) == 2
+    assert [r["idx"] for r in rows] == [0, 1]
+    db.close()

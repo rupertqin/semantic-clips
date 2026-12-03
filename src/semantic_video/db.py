@@ -684,7 +684,9 @@ class Database:
         return int(row["asset_id"]) if row else None
 
     # ---- 语义单元 ----
-    def replace_units(self, asset_id: int, results: list[UnitResult]) -> dict[int, int]:
+    def replace_units(
+        self, asset_id: int, results: list[UnitResult], *, prune: bool = True
+    ) -> dict[int, int]:
         """按 ``(asset_id, idx)`` 非破坏性更新某资产的单元; 返回 ``{idx: unit_id}``。
 
         与「先全删再插」不同:
@@ -693,6 +695,10 @@ class Database:
         - 机器标签重建, 但 ``source='user'`` 的标签保留;
         - ``description_source='user'`` 的人工描述不会被机器描述覆盖;
         - 删掉的旧单元若带人工标签, 先迁移到时间重叠最多的新单元。
+
+        ``prune=False`` 用于**批量检查点写入**: 只写传入的这批单元, 不删本次没
+        传的旧单元(它们还没跑到)。跑完后再用 ``prune=True`` 调一次做收尾,
+        否则旧分割多出来的单元会一直留着。
         """
         existing = [
             dict(r)
@@ -737,17 +743,25 @@ class Database:
             self._rebuild_machine_tags(unit_id, r)
             self._sync_fts(unit_id)
 
-        for old in existing:
-            uid = int(old["id"])
-            if uid in used:
-                continue
-            if uid in user_tagged:
-                target = _overlap_target(results, new_ids, old)
-                if target is not None:
-                    self._migrate_user_tags(uid, target)
-            self._conn.execute("DELETE FROM units WHERE id = ?", (uid,))
-            if self.fts_enabled:
-                self._conn.execute("DELETE FROM units_fts WHERE unit_id = ?", (uid,))
+        if prune:
+            for old in existing:
+                uid = int(old["id"])
+                if uid in used:
+                    continue
+                if uid in user_tagged:
+                    target = _overlap_target(results, new_ids, old)
+                    if target is not None:
+                        self._migrate_user_tags(uid, target)
+                self._conn.execute("DELETE FROM units WHERE id = ?", (uid,))
+                if self.fts_enabled:
+                    self._conn.execute("DELETE FROM units_fts WHERE unit_id = ?", (uid,))
+        else:
+            # 本次没写到的单元还停在负区(上一行为了避开 UNIQUE 把它们挪过去了),
+            # 恢复原 idx, 否则下一批的移位逻辑只会动 idx>=0 的行, 它们永远留负值。
+            self._conn.execute(
+                "UPDATE units SET idx = -idx - 1 WHERE asset_id = ? AND idx < 0",
+                (asset_id,),
+            )
         self._conn.commit()
         return new_ids
 

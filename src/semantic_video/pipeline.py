@@ -5,24 +5,32 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import tempfile
 import time
+from dataclasses import asdict
 from typing import Any, Iterable, Optional
 
 import numpy as np
 
+from . import __version__
 from . import audio as audiomod
 from . import caption, clap, db as dbmod, detection, evidence, features, media, ocr, output, role as rolemod, semantic, subshot, tags
 from .config import ClapConfig, Config, embedding_key
 from .models import (
-    KIND_AUDIO, KIND_VIDEO, MediaUnit, TagHit, UnitResult, UnitTags, tag_hits,
+    KIND_AUDIO, KIND_VIDEO, MediaUnit, TagHit, UnitFeatures, UnitResult, UnitTags, tag_hits,
 )
 
 log = logging.getLogger(__name__)
 
 _UNSET = object()   # 区分「未传模型」与「明确传 None(加载失败/不需要)」
+
+# 每 N 个单元落一次库并写一行 checkpoint(约 2~3 分钟)。断点续跑的最小粒度;
+# 太大会丢进度, 太小会让 SQLite 一直在写。
+_CHECKPOINT_BATCH = 50
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -30,6 +38,84 @@ def _fmt_duration(seconds: float) -> str:
     h, rest = divmod(total, 3600)
     m, s = divmod(rest, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+# ---- 断点续跑: 每单元结果落一行 jsonl, 崩溃后按 (idx, start, end) 复用 ----
+
+def _checkpoint_signature(cfg: Config, path: str) -> str:
+    """配置指纹。检测/采样/子镜头/语义/标签/caption/音频或代码版本一变,
+    checkpoint 就换文件名 —— 不会拿旧口径的结果去续跑。"""
+    payload = {
+        "v": __version__,
+        "path": os.path.abspath(path),
+        "detection": asdict(cfg.detection),
+        "sampling": asdict(cfg.sampling),
+        "subshot": asdict(cfg.subshot),
+        "semantic": asdict(cfg.semantic),
+        "tagging": asdict(cfg.tagging),
+        "caption": asdict(cfg.caption),
+        "audio": asdict(cfg.audio),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _checkpoint_file(cfg: Config, path: str) -> str:
+    stem = os.path.splitext(os.path.basename(path))[0][:40]
+    return os.path.join(
+        cfg.output.dir, ".analyze_state", f"{stem}-{_checkpoint_signature(cfg, path)}.jsonl"
+    )
+
+
+def _unit_key(idx: int, start: float, end: float) -> str:
+    return f"{idx}:{start:.2f}:{end:.2f}"
+
+
+def _result_to_json(r: UnitResult) -> dict[str, Any]:
+    return {
+        "idx": r.unit.index,
+        "start": r.unit.start_time or 0.0,
+        "end": r.unit.end_time or 0.0,
+        "frame_start": r.unit.frame_start,
+        "frame_end": r.unit.frame_end,
+        "tags": asdict(r.tags),
+        "features": asdict(r.features),
+        "hits": [asdict(h) for h in r.hits],
+        "description": r.description,
+        "description_source": r.description_source,
+        "description_model": r.description_model,
+    }
+
+
+def _result_from_json(d: dict[str, Any], unit: MediaUnit) -> UnitResult:
+    """用 checkpoint 里的结果重建 UnitResult; 单元范围以本次检测为准。"""
+    return UnitResult(
+        unit=unit,
+        tags=UnitTags(**d.get("tags", {})),
+        features=UnitFeatures(**d.get("features", {})),
+        hits=[TagHit(**h) for h in d.get("hits", [])],
+        description=d.get("description", ""),
+        description_source=d.get("description_source", ""),
+        description_model=d.get("description_model", ""),
+    )
+
+
+def _load_checkpoint(path: str) -> dict[str, dict[str, Any]]:
+    done: dict[str, dict[str, Any]] = {}
+    if not path or not os.path.exists(path):
+        return done
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                d = json.loads(line)
+                done[_unit_key(int(d["idx"]), float(d["start"]), float(d["end"]))] = d
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("checkpoint 读取失败, 当作没有: %s", exc)
+        return {}
+    return done
 
 
 def _ensure_caption_model(cfg: Config, model_pack: Any) -> Optional[dict[str, Any]]:
@@ -66,7 +152,8 @@ def _vlm_hits(res: caption.CaptionResult, cfg: Config) -> list[TagHit]:
 
 
 def process_asset(
-    path: str, cfg: Config, caption_model: Any = _UNSET, clap_model: Any = _UNSET
+    path: str, cfg: Config, caption_model: Any = _UNSET, clap_model: Any = _UNSET,
+    *, resume: bool = False,
 ) -> int:
     """按扩展名分派到视频/音频/图片管线, 返回 asset_id。"""
     kind = media.kind_for(path)
@@ -77,7 +164,7 @@ def process_asset(
             f"音频 {', '.join(media.AUDIO_EXTS)}; 图片 {', '.join(media.IMAGE_EXTS)}"
         )
     if kind == KIND_VIDEO:
-        return process_video(path, cfg, caption_model)
+        return process_video(path, cfg, caption_model, resume=resume)
     if kind == KIND_AUDIO:
         return process_audio(path, cfg, clap_model)
     return process_image(path, cfg, caption_model)
@@ -85,8 +172,14 @@ def process_asset(
 
 # ---- 视频(镜头切片) ----
 
-def process_video(path: str, cfg: Config, caption_model: Any = _UNSET) -> int:
-    """处理单个视频, 写入数据库, 返回 asset_id。源视频保持原位, 只读。"""
+def process_video(
+    path: str, cfg: Config, caption_model: Any = _UNSET, *, resume: bool = False
+) -> int:
+    """处理单个视频, 写入数据库, 返回 asset_id。源视频保持原位, 只读。
+
+    每 ``_CHECKPOINT_BATCH`` 个单元落一次库并写 checkpoint; ``resume=True``
+    时先读 checkpoint, 已算过的单元直接复用(不重新跑 VLM)。
+    """
     t0 = time.time()
     info, cap = features.probe_video(path)
     fps = info.fps or 1.0
@@ -125,65 +218,101 @@ def process_video(path: str, cfg: Config, caption_model: Any = _UNSET) -> int:
     results: list[UnitResult] = []
     total = len(scenes)
     step = max(1, total // 20)          # 大约每 5% 报一次进度
-    log.info("开始逐单元分析: %d 个单元%s", total, " + 语义描述" if model_pack else "(仅 CV 标签)")
+    ckpt_path = _checkpoint_file(cfg, path) if total else ""
+    done = _load_checkpoint(ckpt_path) if (resume and ckpt_path) else {}
+    if ckpt_path:
+        os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+    ckpt_fh = open(ckpt_path, "a" if done else "w", encoding="utf-8") if ckpt_path else None
+    pending: list[UnitResult] = []      # 还没落库的新结果
+    reused = 0
+    log.info(
+        "开始逐单元分析: %d 个单元%s%s",
+        total,
+        " + 语义描述" if model_pack else "(仅 CV 标签)",
+        f", 断点续跑复用 {len(done)} 个" if done else "",
+    )
     try:
-        for i, sc in enumerate(scenes, 1):
-            t_cv = time.time()
-            # 每个单元只 seek 一次: 特征与 caption 复用同一批采样帧
-            samples = features.sample_scene_frames(cap, sc, fps, cfg.sampling)
-            feat = features.analyze_visual(
-                cap, sc, fps, cfg.sampling, frames=[f for _, f in samples]
-            )
-            if audio_track is not None:
-                rms, zcr, speech, music, silence = features.scene_audio_features(
-                    audio_track, sc, cfg.audio
+        with dbmod.Database(dbmod.db_path(cfg)) as db:
+            asset_id = db.upsert_asset(info)
+            for i, sc in enumerate(scenes, 1):
+                cached = done.get(_unit_key(sc.index, sc.start_time or 0.0, sc.end_time or 0.0))
+                if cached is not None:
+                    results.append(_result_from_json(cached, sc))
+                    reused += 1
+                    continue
+                t_cv = time.time()
+                # 每个单元只 seek 一次: 特征与 caption 复用同一批采样帧
+                samples = features.sample_scene_frames(cap, sc, fps, cfg.sampling)
+                feat = features.analyze_visual(
+                    cap, sc, fps, cfg.sampling, frames=[f for _, f in samples]
                 )
-                feat.rms, feat.zcr = rms, zcr
-                feat.speech_ratio, feat.music_ratio, feat.silence_ratio = speech, music, silence
-            cls = semantic.classify(sc, feat, cfg.semantic, audio_available=info.has_audio)
-            cv_tags = tags.derive_tags(feat, cfg.tagging)  # 字幕/光线/色调/运镜/动态
-            hits = tag_hits(cv_tags, "cv")
-            description = ""
-            cv_cost = time.time() - t_cv
-            vlm_cost = 0.0
-            if model_pack is not None:
-                t_vlm = time.time()
-                reuse = samples if cfg.caption.reuse_feature_frames else None
-                cap_res = caption.scene_description(
-                    cap, sc, fps, model_pack, cfg.caption, frames=reuse
+                if audio_track is not None:
+                    rms, zcr, speech, music, silence = features.scene_audio_features(
+                        audio_track, sc, cfg.audio
+                    )
+                    feat.rms, feat.zcr = rms, zcr
+                    feat.speech_ratio, feat.music_ratio, feat.silence_ratio = speech, music, silence
+                cls = semantic.classify(sc, feat, cfg.semantic, audio_available=info.has_audio)
+                cv_tags = tags.derive_tags(feat, cfg.tagging)  # 字幕/光线/色调/运镜/动态
+                hits = tag_hits(cv_tags, "cv")
+                description = ""
+                cv_cost = time.time() - t_cv
+                vlm_cost = 0.0
+                if model_pack is not None:
+                    t_vlm = time.time()
+                    reuse = samples if cfg.caption.reuse_feature_frames else None
+                    cap_res = caption.scene_description(
+                        cap, sc, fps, model_pack, cfg.caption, frames=reuse
+                    )
+                    description = cap_res.description
+                    hits.extend(_vlm_hits(cap_res, cfg))
+                    vlm_cost = time.time() - t_vlm
+                r = UnitResult(
+                    unit=sc, tags=cls, features=feat, hits=hits,
+                    description=description,
+                    description_source="vlm" if description else "",
+                    description_model=cfg.caption.model if description else "",
                 )
-                description = cap_res.description
-                hits.extend(_vlm_hits(cap_res, cfg))
-                vlm_cost = time.time() - t_vlm
-            results.append(UnitResult(
-                unit=sc, tags=cls, features=feat, hits=hits,
-                description=description,
-                description_source="vlm" if description else "",
-                description_model=cfg.caption.model if description else "",
-            ))
-            log.debug("单元 %d: CV %.2fs + VLM %.2fs", i, cv_cost, vlm_cost)
-            if i % step == 0 or i == total:
-                elapsed = time.time() - t0
-                eta = elapsed / i * (total - i)
-                log.info(
-                    "单元 %d/%d (%.0f%%) 已用 %s, 预计还需 %s",
-                    i, total, 100.0 * i / total,
-                    _fmt_duration(elapsed), _fmt_duration(eta),
-                )
+                results.append(r)
+                pending.append(r)
+                if ckpt_fh is not None:
+                    ckpt_fh.write(json.dumps(_result_to_json(r), ensure_ascii=False) + "\n")
+                    ckpt_fh.flush()
+                if len(pending) >= _CHECKPOINT_BATCH:
+                    # 只写这批, 不删还没跑到的旧单元(否则下次重跑会把它们当删除)
+                    db.replace_units(asset_id, pending, prune=False)
+                    pending.clear()
+                log.debug("单元 %d: CV %.2fs + VLM %.2fs", i, cv_cost, vlm_cost)
+                if i % step == 0 or i == total:
+                    elapsed = time.time() - t0
+                    eta = elapsed / i * (total - i)
+                    log.info(
+                        "单元 %d/%d (%.0f%%) 已用 %s, 预计还需 %s",
+                        i, total, 100.0 * i / total,
+                        _fmt_duration(elapsed), _fmt_duration(eta),
+                    )
+            if reused:
+                log.info("断点续跑: 复用 %d 个单元, 本次新算 %d 个", reused, total - reused)
+
+            # 4) 可选: 实际切片段
+            if cfg.output.extract:
+                log.info("切出片段…")
+                output.extract_clips(path, results, cfg)
+
+            # 5) 入库收尾: 非破坏性更新 + 删掉本次没产出的旧单元
+            #    不再 renumber_ids(): 主键被事件/人工标注引用, 重排会让这些引用错位。
+            log.info("写入数据库…")
+            db.replace_units(asset_id, results, prune=True)
     finally:
         cap.release()
+        if ckpt_fh is not None:
+            ckpt_fh.close()
 
-    # 4) 可选: 实际切片段
-    if cfg.output.extract:
-        log.info("切出片段…")
-        output.extract_clips(path, results, cfg)
-
-    # 5) 入库: upsert 资产 -> 非破坏性更新单元
-    #    不再 renumber_ids(): 主键被事件/人工标注引用, 重排会让这些引用错位。
-    log.info("写入数据库…")
-    with dbmod.Database(dbmod.db_path(cfg)) as db:
-        asset_id = db.upsert_asset(info)
-        db.replace_units(asset_id, results)
+    if ckpt_path:
+        try:
+            os.remove(ckpt_path)          # 成功才删; 中断时留着给 --resume
+        except OSError:
+            pass
 
     log.info(
         "已处理 %s: %d 个单元, 耗时 %s",

@@ -175,6 +175,9 @@ pip install -e ".[audio]"     # CLAP 音频标签/向量检索(torch + transform
 semantic-video analyze /path/to/media/
 semantic-video /path/to/photo.jpg
 semantic-video analyze bgm.mp3 --no-caption        # 音频本来就不需要 VLM
+# 断点续跑: 每 50 个单元落一次库并写 output/.analyze_state/<片名>-<配置指纹>.jsonl,
+# 中断后加 --resume 会复用已算完的单元; 成功跑完自动删除, 换配置/模型指纹变化即失效。
+semantic-video analyze /path/to/film.mp4 --resume
 
 # 查询
 semantic-video list                      # 资产列表(类型/单元数/时长/规格)
