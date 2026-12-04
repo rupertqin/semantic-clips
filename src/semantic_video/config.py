@@ -529,6 +529,12 @@ class CaptionConfig:
     reuse_feature_frames: bool = True
     # 最近采样帧与目标时刻的最大偏差(秒); 超过则回退为精确 seek, 避免长场景偏太多。
     reuse_max_gap: float = 2.0
+    # 撞上 max_tokens 或输出明显退化(刷屏字符/整句复读)时, 当场重跑该帧的次数(0 关)。
+    # 关键前提: mlx-vlm 默认 temperature=0(贪心), 同参数重跑必然复现同一串坏输出,
+    # 所以重试必须换采样参数(下面两项)才有效 —— 这也是「事后原样重跑」治不了的原因。
+    retry_truncated: int = 2
+    retry_temperature: float = 0.3        # 重试时的采样温度(打破贪心复读)
+    retry_repetition_penalty: float = 1.05  # 重试时的重复惩罚(再压一层复读)
 
 
 @dataclass

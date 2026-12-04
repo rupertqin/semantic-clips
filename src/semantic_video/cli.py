@@ -795,7 +795,7 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
             return 1
 
         started = time.time()
-        done = skipped = truncated = failed = 0
+        done = skipped = truncated = failed = dropped = 0
         cap = None
         current: Optional[int] = None
         try:
@@ -833,7 +833,23 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
                     if res.truncated:
                         truncated += 1
                     if not res.description:
-                        skipped += 1
+                        # 截断/退化已在 caption 层当场重试过, 到这里说明重试也没救:
+                        # 不入库, 留空让下次增量自动补(写坏文本反而污染检索)。
+                        if res.truncated:
+                            dropped += 1
+                            # --redo 时旧值若是同一类脏数据(复读/刷屏), 必须清掉:
+                            # 留着会让该单元永远进不了增量补描述的范围。
+                            old_desc = row.get("description") or ""
+                            if captionmod._is_degenerate(old_desc) and db.clear_unit_description(
+                                int(row["id"])
+                            ):
+                                db.replace_tags_by_source(int(row["id"]), "vlm", [])
+                                log.warning(
+                                    "单元 %s 的旧描述是退化输出, 已清除, 下次增量重补",
+                                    row["id"],
+                                )
+                        else:
+                            skipped += 1
                     else:
                         db.update_unit_description(
                             int(row["id"]), res.description,
@@ -878,7 +894,7 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
                         n, len(rows), 100.0 * n / len(rows),
                         _fmt_duration(elapsed), _fmt_duration(eta),
                         "".join([
-                            f", 截断 {truncated}" if truncated else "",
+                            f", 截断未入库 {dropped}" if dropped else "",
                             f", 失败 {failed}" if failed else "",
                         ]),
                     )
@@ -892,7 +908,8 @@ def _cmd_caption(args: argparse.Namespace, cfg: Config) -> int:
                 dump_fh.close()
     print(
         f"{'重跑' if args.redo else '补'}描述完成: 更新 {done} 个, "
-        f"跳过 {skipped} 个, 失败 {failed} 个, 截断 {truncated} 个"
+        f"跳过 {skipped} 个, 失败 {failed} 个, "
+        f"截断 {truncated} 个(重试后仍未入库 {dropped} 个, 下次增量会再补)"
     )
     return 0
 

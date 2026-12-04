@@ -960,7 +960,7 @@ class Database:
         """
         sql = [
             """SELECT u.id, u.idx, u.start_time, u.end_time, u.duration, u.asset_id,
-                      u.description_at, u.description_source,
+                      u.description, u.description_at, u.description_source,
                       a.kind AS asset_kind, a.path AS asset_path, a.name AS asset_name
                  FROM units u JOIN assets a ON a.id = u.asset_id
                 WHERE a.kind != 'audio'"""
@@ -1006,6 +1006,28 @@ class Database:
             (description, source, model, _now(), unit_id),
         )
         self._sync_fts(unit_id)
+
+    def clear_unit_description(self, unit_id: int) -> bool:
+        """清空机器描述, 让单元回到「待补描述」池(人工描述不动)。
+
+        重跑时新输出被判为截断/退化而丢弃时用: 旧脏值留着会让这个单元永远进不了
+        增量补描述的范围(``units_for_caption`` 只挑描述为空的), 清空后才能自愈。
+        """
+        row = self._conn.execute(
+            "SELECT description_source FROM units WHERE id = ?", (unit_id,)
+        ).fetchone()
+        if row is None or row["description_source"] == "user":
+            return False
+        cur = self._conn.execute(
+            "UPDATE units SET description = NULL, description_tokens = NULL, "
+            "description_source = NULL, description_model = NULL, description_at = NULL "
+            "WHERE id = ?",
+            (unit_id,),
+        )
+        if not cur.rowcount:
+            return False
+        self._sync_fts(unit_id)
+        return True
 
     def set_unit_ocr(self, unit_id: int, text: str) -> None:
         """写入图中文字并同步检索索引(OCR 与描述分开存)。"""

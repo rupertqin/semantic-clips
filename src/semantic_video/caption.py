@@ -11,6 +11,7 @@ import os
 import re
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -86,12 +87,20 @@ def load_model(mcfg: CaptionConfig) -> Optional[dict[str, Any]]:
 
 
 def _generate(
-    model_pack: dict[str, Any], image_path: str, mcfg: CaptionConfig
+    model_pack: dict[str, Any],
+    image_path: str,
+    mcfg: CaptionConfig,
+    *,
+    temperature: float = 0.0,
+    repetition_penalty: Optional[float] = None,
 ) -> tuple[str, bool]:
     """对单帧图片生成原始文本; 返回 ``(文本, 是否撞上 max_tokens)``。
 
     截断必须能被上层看到: 输出逼近上限时, **按行序写在最后面的字段最先丢**,
     只看文本内容发现不了。
+
+    ``temperature`` / ``repetition_penalty`` 只在重试时传: 首次仍走模型的贪心
+    解码(与历史输出一致), 重试才换采样参数打破复读死锁。
     """
     from mlx_vlm import generate
     from mlx_vlm.prompt_utils import apply_chat_template
@@ -102,10 +111,27 @@ def _generate(
     prompt = apply_chat_template(
         processor, config=model.config, prompt=prompt_text, num_images=1
     )
+    sampling: dict[str, Any] = {}
+    if temperature:
+        sampling["temperature"] = float(temperature)
+    if repetition_penalty:
+        # 只惩罚最近生成段: 全量 context 会连 prompt 里的「场景/人物」字段名一起压,
+        # 反而让模型不敢按格式输出。
+        sampling["repetition_penalty"] = float(repetition_penalty)
+        sampling["repetition_context_size"] = 64
     started = time.time()
-    result = generate(
-        model, processor, prompt, image=image_path, max_tokens=mcfg.max_tokens
-    )
+    try:
+        result = generate(
+            model, processor, prompt, image=image_path,
+            max_tokens=mcfg.max_tokens, **sampling,
+        )
+    except TypeError as exc:   # 老版本 mlx-vlm 不认这些采样参数
+        if not sampling:
+            raise
+        log.debug("当前 mlx-vlm 不支持采样参数(%s), 回退默认解码", exc)
+        result = generate(
+            model, processor, prompt, image=image_path, max_tokens=mcfg.max_tokens
+        )
     text = (result.text or "").strip()
     gen_tokens = int(getattr(result, "generation_tokens", 0) or 0)
     truncated = bool(mcfg.max_tokens) and gen_tokens >= int(mcfg.max_tokens)
@@ -126,6 +152,59 @@ def _generate(
             f"{getattr(result, 'generation_tps', 0):.1f}",
             mcfg.max_tokens,
         )
+    return text, truncated
+
+
+def _is_degenerate(text: str) -> bool:
+    """识别模型的退化输出(刷屏同一字符 / 整句复读)。
+
+    这类输出不一定撞 max_tokens(模型也可能刷一小段就 EOS), 只看 truncated 会漏,
+    所以内容上再兜一层。判据刻意保守, 只抓「明显不是描述」的形态:
+    单一字符占一半以上, 或某片段连续重复 >=3 次且覆盖六成文本。
+    """
+    compact = "".join((text or "").split())
+    if len(compact) < 20:
+        return False
+    if max(Counter(compact).values()) / len(compact) >= 0.5:
+        return True
+    # 整句复读: 按句号/换行切句后, 某一句反复出现且占据大半文本
+    parts = [p.strip() for p in re.split(r"[。！？!?\n]+", text or "") if p.strip()]
+    total = sum(len(p) for p in parts)
+    if not parts or total < 20:
+        return False
+    sent, count = Counter(parts).most_common(1)[0]
+    return count >= 3 and len(sent) >= 6 and count * len(sent) / total >= 0.6
+
+
+def _generate_with_retry(
+    model_pack: dict[str, Any], image_path: str, mcfg: CaptionConfig
+) -> tuple[str, bool]:
+    """生成一帧; 撞上限或退化就换采样参数**当场**重试(不留给事后批量重跑)。
+
+    贪心解码(temperature=0)下同参数重跑必然复现同一串坏输出, 所以重试逐级加
+    temperature / repetition_penalty —— 实测这一步能让复读的帧立刻回到正常七字段。
+    """
+    text, truncated = _generate(model_pack, image_path, mcfg)
+    attempts = max(0, int(mcfg.retry_truncated))
+    for i in range(attempts):
+        if not truncated and not _is_degenerate(text):
+            break
+        log.warning(
+            "语义输出%s, 当场重试 %d/%d(温度 %.2f%s)",
+            "撞上 max_tokens" if truncated else "疑似退化",
+            i + 1, attempts, mcfg.retry_temperature,
+            f", 重复惩罚 {mcfg.retry_repetition_penalty:.2f}" if i else "",
+        )
+        # 第 1 次只加温度(最接近原分布), 第 2 次再叠重复惩罚压复读
+        text2, truncated2 = _generate(
+            model_pack, image_path, mcfg,
+            temperature=mcfg.retry_temperature,
+            repetition_penalty=mcfg.retry_repetition_penalty if i else None,
+        )
+        if text2:
+            text, truncated = text2, truncated2
+        if text and not truncated and not _is_degenerate(text):
+            return text, False
     return text, truncated
 
 
@@ -194,10 +273,15 @@ def _resize_for_model(frame: np.ndarray, image_size: int) -> np.ndarray:
 def _describe_frames(
     frames: list[np.ndarray], model_pack: dict[str, Any], mcfg: CaptionConfig
 ) -> CaptionResult:
-    """对若干帧逐帧生成语义并合并(描述拼接、标签取并集)。"""
+    """对若干帧逐帧生成语义并合并(描述拼接、标签取并集)。
+
+    每帧已当场重试过(见 ``_generate_with_retry``); 仍截断/退化的输出**丢弃**:
+    把「!!!...」这类复读文本写进库只会污染检索, 留空反而让下次增量自动补。
+    """
     merged = CaptionResult()
     seen_desc: list[str] = []
     raws: list[str] = []
+    dropped = 0
     tmp_path = ""
     try:
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as fh:
@@ -206,11 +290,17 @@ def _describe_frames(
             frame = _resize_for_model(frame, mcfg.image_size)
             if not cv2.imwrite(tmp_path, frame):
                 continue
-            txt, truncated = _generate(model_pack, tmp_path, mcfg)
-            merged.truncated = merged.truncated or truncated
+            txt, truncated = _generate_with_retry(model_pack, tmp_path, mcfg)
             if not txt:
                 continue
-            raws.append(txt)
+            raws.append(txt)          # 坏输出也留在 raw 里, --dump 才能复核
+            if truncated or _is_degenerate(txt):
+                dropped += 1
+                log.warning(
+                    "丢弃截断/退化的语义输出(重试 %d 次仍失败), 该单元不入库",
+                    int(mcfg.retry_truncated),
+                )
+                continue
             r = _parse(txt)
             if r.description:
                 seen_desc.append(r.description)
@@ -229,6 +319,8 @@ def _describe_frames(
                 pass
     merged.description = " / ".join(seen_desc)
     merged.raw = "\n---\n".join(raws)
+    # 只有「一帧可用都没有」才算截断失败; 多帧里坏一帧不该让整条结果被丢弃
+    merged.truncated = bool(dropped) and not merged.description
     return merged
 
 
@@ -263,7 +355,20 @@ def scene_description(
             frame = _read_at(cap, t, fps, scene)
         if frame is not None:
             picked.append(frame)
-    return _describe_frames(picked, model_pack, mcfg)
+    res = _describe_frames(picked, model_pack, mcfg)
+
+    # 兜底换帧: 个别画面会让这个 4bit 模型稳定输出 "!!!!"(换温度/重复惩罚都无效,
+    # 但同一场景换个时刻就正常)。此时重抽 20%/80% 处的帧, 画面仍具代表性。
+    if res.truncated and int(mcfg.retry_truncated) > 0 and duration > 0:
+        for frac in (0.2, 0.8):
+            alt = _read_at(cap, start + duration * frac, fps, scene)
+            if alt is None:
+                continue
+            res2 = _describe_frames([alt], model_pack, mcfg)
+            if res2.description:
+                log.info("原帧触发模型退化, 换到场景 %.0f%% 处重抽后取到语义", frac * 100)
+                return res2
+    return res
 
 
 def describe_image(

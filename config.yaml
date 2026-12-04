@@ -221,6 +221,11 @@ caption:
   image_size: 640                  # 实测 768->3.8s, 640->2.8s(视觉 token/prefill 更少)
   reuse_feature_frames: true   # 复用特征抽帧(采样含中点), caption 不再单独 seek(4K 约省 0.45s/clip)
   reuse_max_gap: 2.0           # 兜底: 最近采样帧与目标时刻偏差超过此值才回退精确 seek
+  # 截断/退化当场重试: 贪心解码(temp=0)同参数重跑会复现同一串坏输出("!!!!"或整句复读),
+  # 所以重试换采样参数; 仍失败则该单元不入库, 下次增量自动补。
+  retry_truncated: 2           # 每帧最多重试次数(0 关)
+  retry_temperature: 0.3       # 重试温度(打破贪心复读)
+  retry_repetition_penalty: 1.05  # 重试重复惩罚(再压一层复读)
 
 # 输出
 output:
