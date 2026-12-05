@@ -1,0 +1,55 @@
+---
+import type { UnitRow } from '../lib/queries.ts';
+import { fmtDuration, fmtRange, KIND_BADGE, KIND_LABELS } from '../lib/format.ts';
+import TagChips from './TagChips.astro';
+
+interface Props {
+  unit: UnitRow;
+  showAsset?: boolean;
+}
+
+const { unit, showAsset = false } = Astro.props;
+const range = fmtRange(unit.start_time, unit.end_time);
+// 视频/音频统一走 /media/thumb：库里没有落库缩略图时，服务端按需抽帧/画波形兜底
+const thumb = unit.asset_kind === 'image' ? `/media/full/${unit.id}` : `/media/thumb/${unit.id}`;
+const description = (unit.description || '').trim();
+const duration = unit.duration !== null ? fmtDuration(unit.duration) : null;
+---
+
+<article class:list={['clip-card', unit.is_ad && 'is-ad']} data-unit-card={unit.id}>
+  <div class="cover">
+    <img
+      src={thumb}
+      alt=""
+      loading="lazy"
+      onerror="this.closest('.cover').classList.add('cover--broken');this.remove()"
+    />
+    <span class:list={['badge', 'badge--tl', KIND_BADGE[unit.asset_kind]]}>
+      {KIND_LABELS[unit.asset_kind] ?? unit.asset_kind}
+    </span>
+    {range && <span class="badge badge--bl">{range}</span>}
+    {duration && <span class="badge badge--br">{duration}</span>}
+    {unit.is_ad && <span class="badge badge--ad" style="top:8px;right:8px">广告</span>}
+    <button class="play-fab" type="button" data-open-unit={unit.id} aria-label="查看并播放该单元">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5-11-6.5Z" /></svg>
+    </button>
+  </div>
+  <div class="clip-card__body">
+    <div class:list={['clip-card__desc', !description && 'is-empty']}>
+      {description || '（无描述）'}
+    </div>
+    <TagChips tags={unit.tags} />
+    <div class="clip-card__foot">
+      {
+        showAsset ? (
+          <a class="clip-card__asset" href={`/asset/${unit.asset_id}`} title={unit.asset_name}>
+            {unit.asset_name}
+          </a>
+        ) : (
+          <span class="clip-card__asset">#{unit.idx}</span>
+        )
+      }
+      <button class="btn btn--ghost" type="button" data-open-unit={unit.id}>详情</button>
+    </div>
+  </div>
+</article>

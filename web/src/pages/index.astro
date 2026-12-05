@@ -1,0 +1,127 @@
+---
+import Base from '../layouts/Base.astro';
+import FilterPanel from '../components/FilterPanel.astro';
+import AssetCard from '../components/AssetCard.astro';
+import Pagination from '../components/Pagination.astro';
+import EmptyState from '../components/EmptyState.astro';
+import { dbExists, dbFile } from '../lib/env.ts';
+import * as Q from '../lib/queries.ts';
+import { intParam, kindParam } from '../lib/url.ts';
+
+const params = Astro.url.searchParams;
+const page = intParam(params, 'page', 1);
+const limit = 24;
+const q = params.get('q') ?? '';
+const kind = kindParam(params);
+const selectedTags = params.getAll('tag');
+
+const dbReady = dbExists();
+let loadError: string | null = null;
+let statsData: Q.Stats | null = null;
+let tags: Q.TagInfo[] = [];
+let items: Q.AssetRow[] = [];
+let hasMore = false;
+
+if (dbReady) {
+  try {
+    statsData = Q.stats();
+    tags = Q.listTags();
+    const result = Q.listAssets({
+      q,
+      kind,
+      tags: selectedTags,
+      limit,
+      offset: (page - 1) * limit,
+    });
+    items = result.items;
+    hasMore = result.hasMore;
+  } catch (error) {
+    loadError = error instanceof Error ? error.message : String(error);
+  }
+}
+
+const filterSummary = [
+  q ? `关键词「${q}」` : '',
+  kind ? `类型 ${kind}` : '',
+  selectedTags.length ? `标签 ${selectedTags.join(' / ')}` : '',
+]
+  .filter(Boolean)
+  .join(' · ');
+---
+
+<Base title="资产库" query={q} active="assets" stats={statsData}>
+  <div class="shell">
+    <aside class="sidebar">
+      <FilterPanel mode="assets" action="/" params={params} tags={tags} />
+    </aside>
+
+    <section class="main">
+      <div class="section-head">
+        <h1>
+          资产库
+          <small>
+            {dbReady
+              ? `${statsData?.units ?? 0} 个语义单元 · ${statsData?.video ?? 0} 部视频 · ${statsData?.audio ?? 0} 条音频 · ${statsData?.image ?? 0} 张图片`
+              : '等待数据库'}
+          </small>
+        </h1>
+        <div class="toolbar">
+          {filterSummary && <span class="result-meta">{filterSummary}</span>}
+          <a class="btn" href={q ? `/search?q=${encodeURIComponent(q)}` : '/search'}>检索单元</a>
+        </div>
+      </div>
+
+      {
+        !dbReady && (
+          <div class="notice">
+            <span>⚠</span>
+            <div>
+              <b>找不到数据库文件</b>
+              <p style="margin:6px 0 0">
+                期望路径：<code>{dbFile()}</code><br />
+                先运行 <code>semantic-video analyze &lt;媒体目录&gt;</code> 入库，或用环境变量
+                <code>SEMANTIC_VIDEO_DB</code> 指向已有库。
+              </p>
+            </div>
+          </div>
+        )
+      }
+
+      {
+        dbReady && loadError && (
+          <div class="notice">
+            <span>⚠</span>
+            <div>
+              <b>读取数据库失败</b>
+              <p style="margin:6px 0 0">{loadError}</p>
+            </div>
+          </div>
+        )
+      }
+
+      {
+        dbReady && !loadError && items.length === 0 && (
+          <EmptyState
+            title="没有匹配的资产"
+            hint="当前筛选条件下没有资产。可以清除筛选，或改用单元检索按描述/标签查找片段。"
+            actionHref="/"
+          />
+        )
+      }
+
+      {
+        items.length > 0 && (
+          <div class="grid grid--assets">
+            {items.map((asset) => (
+              <AssetCard asset={asset} />
+            ))}
+          </div>
+        )
+      }
+
+      {dbReady && !loadError && items.length > 0 && (
+        <Pagination path="/" params={params} page={page} hasMore={hasMore} />
+      )}
+    </section>
+  </div>
+</Base>

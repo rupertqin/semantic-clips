@@ -1,0 +1,17 @@
+---
+// 单元详情抽屉骨架：内容与交互由 src/scripts/drawer.ts 填充。
+---
+
+<div class="drawer" id="unit-drawer" aria-hidden="true">
+  <div class="drawer__overlay" data-drawer-close></div>
+  <aside class="drawer__panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <header class="drawer__head">
+      <div class="drawer__headline">
+        <div class="drawer__title" id="drawer-title">单元详情</div>
+        <div class="drawer__sub" id="drawer-sub"></div>
+      </div>
+      <button class="icon-btn" type="button" data-drawer-close aria-label="关闭详情">✕</button>
+    </header>
+    <div class="drawer__body" id="drawer-body"></div>
+  </aside>
+</div>

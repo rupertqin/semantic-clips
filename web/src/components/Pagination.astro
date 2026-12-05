@@ -1,0 +1,64 @@
+---
+import { applyParams, href } from '../lib/url.ts';
+
+interface Props {
+  path: string;
+  params: URLSearchParams;
+  page: number;
+  hasMore: boolean;
+}
+
+const { path, params, page, hasMore } = Astro.props;
+const pageHref = (target: number) =>
+  href(path, applyParams(params, { page: String(target) }, { resetPage: false }));
+const prevHref = pageHref(page - 1);
+const nextHref = pageHref(page + 1);
+
+// 没有 COUNT(*)：只知道「有下一页」时，页码最多推到 page+1；
+// 但仍把 1、当前页前后展示出来，避免分页器只剩一个数字。
+const lastKnown = hasMore ? page + 1 : page;
+const numbers = [...new Set([1, Math.max(1, page - 1), page, Math.min(lastKnown, page + 1)])]
+  .filter((n) => n >= 1 && n <= Math.max(1, lastKnown))
+  .sort((a, b) => a - b);
+---
+
+{
+  (page > 1 || hasMore) && (
+    <nav class="pagination" aria-label="分页">
+      {page > 1 ? (
+        <a class="pager" href={prevHref} rel="prev">
+          上一页
+        </a>
+      ) : (
+        <span class="pager is-disabled" aria-hidden="true">
+          上一页
+        </span>
+      )}
+
+      {numbers.map((n, index) => (
+        <>
+          {index > 0 && n - numbers[index - 1] > 1 && <span class="pager pager--gap">…</span>}
+          {n === page ? (
+            <span class="pager is-on" aria-current="page">
+              {n}
+            </span>
+          ) : (
+            <a class="pager" href={pageHref(n)}>
+              {n}
+            </a>
+          )}
+        </>
+      ))}
+
+      {hasMore ? (
+        <a class="pager" href={nextHref} rel="next">
+          下一页
+        </a>
+      ) : (
+        <span class="pager is-disabled" aria-hidden="true">
+          下一页
+        </span>
+      )}
+    </nav>
+  )
+}

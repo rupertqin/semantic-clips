@@ -1,0 +1,54 @@
+---
+import type { AssetRow } from '../lib/queries.ts';
+import { fmtBytes, fmtDuration, KIND_BADGE, KIND_LABELS } from '../lib/format.ts';
+
+interface Props {
+  asset: AssetRow;
+}
+
+const { asset } = Astro.props;
+// 有落库缩略图的单元优先；否则用第一个单元按需抽帧/画波形（服务端兜底）
+const coverUnit = asset.cover_unit ?? asset.first_unit;
+const cover =
+  coverUnit === null
+    ? null
+    : asset.kind === 'image'
+      ? `/media/full/${coverUnit}`
+      : `/media/thumb/${coverUnit}`;
+const kindLabel = KIND_LABELS[asset.kind] ?? asset.kind;
+---
+
+<a class="asset-card" href={`/asset/${asset.id}`}>
+  <div class="cover">
+    {
+      cover ? (
+        <img
+          src={cover}
+          alt=""
+          loading="lazy"
+          onerror="this.closest('.cover').classList.add('cover--broken');this.remove()"
+        />
+      ) : (
+        <div class="cover__ph">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="2.5" y="4.5" width="19" height="15" rx="2.5" />
+            <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none" />
+          </svg>
+          {asset.kind === 'audio' ? '无波形缩略图' : '无缩略图'}
+        </div>
+      )
+    }
+    <span class:list={['badge', 'badge--tl', KIND_BADGE[asset.kind]]}>{kindLabel}</span>
+    {asset.duration !== null && <span class="badge badge--bl">{fmtDuration(asset.duration)}</span>}
+    <span class="badge badge--br">{asset.unit_count} 单元</span>
+  </div>
+  <div class="asset-card__body">
+    <div class="asset-card__name" title={asset.name}>{asset.name}</div>
+    <div class="asset-card__meta">
+      {asset.width > 0 && <span>{asset.width}×{asset.height}</span>}
+      {asset.fps > 0 && <><i class="dot"></i><span>{asset.fps.toFixed(2)} fps</span></>}
+      <i class="dot"></i>
+      <span>{fmtBytes(asset.size_bytes)}</span>
+    </div>
+  </div>
+</a>

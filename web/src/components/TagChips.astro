@@ -1,0 +1,23 @@
+---
+import type { UnitTag } from '../lib/queries.ts';
+
+interface Props {
+  tags: UnitTag[];
+  max?: number;
+}
+
+const { tags, max = 8 } = Astro.props;
+const shown = tags.slice(0, max);
+const rest = tags.length - shown.length;
+---
+
+<div class="tags">
+  {
+    shown.map((tag) => (
+      <span class:list={['tag', tag.source === 'user' && 'tag--user']} data-cat={tag.category} title={`${tag.category} · ${tag.source}`}>
+        {tag.name}
+      </span>
+    ))
+  }
+  {rest > 0 && <span class="tag tag--more">+{rest}</span>}
+</div>

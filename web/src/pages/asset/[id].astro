@@ -1,0 +1,235 @@
+---
+import Base from '../../layouts/Base.astro';
+import ClipCard from '../../components/ClipCard.astro';
+import Pagination from '../../components/Pagination.astro';
+import EmptyState from '../../components/EmptyState.astro';
+import { dbExists } from '../../lib/env.ts';
+import * as Q from '../../lib/queries.ts';
+import { applyParams, href, intParam } from '../../lib/url.ts';
+import { fmtBytes, fmtDuration, KIND_BADGE, KIND_LABELS } from '../../lib/format.ts';
+
+const params = Astro.url.searchParams;
+const assetId = Number(Astro.params.id);
+const page = intParam(params, 'page', 1);
+const limit = 60;
+const q = params.get('q') ?? '';
+const tag = params.get('tag') ?? '';
+
+const dbReady = dbExists();
+let asset: Q.AssetDetail | null = null;
+let statsData: Q.Stats | null = null;
+let units: Q.UnitRow[] = [];
+let hasMore = false;
+let tagCounts: Q.TagInfo[] = [];
+let loadError: string | null = null;
+
+if (!Number.isFinite(assetId) || assetId <= 0) {
+  Astro.response.status = 404;
+} else if (dbReady) {
+  try {
+    statsData = Q.stats();
+    asset = Q.getAsset(assetId);
+    if (asset) {
+      const result = Q.listUnitsOfAsset(assetId, {
+        q,
+        tag,
+        limit,
+        offset: (page - 1) * limit,
+      });
+      units = result.items;
+      hasMore = result.hasMore;
+      tagCounts = Q.assetTagCounts(assetId);
+    } else {
+      Astro.response.status = 404;
+    }
+  } catch (error) {
+    loadError = error instanceof Error ? error.message : String(error);
+  }
+}
+
+const coverUnit = asset?.cover_unit ?? asset?.first_unit ?? null;
+const cover =
+  coverUnit === null
+    ? null
+    : asset?.kind === 'image'
+      ? `/media/full/${coverUnit}`
+      : `/media/thumb/${coverUnit}`;
+const previewUnit = asset?.first_unit ?? null;
+const kindLabel = asset ? (KIND_LABELS[asset.kind] ?? asset.kind) : '';
+const tagHref = (name: string) =>
+  href(`/asset/${assetId}`, applyParams(params, { tag: tag === name ? null : name }));
+---
+
+<Base title={asset?.name ?? '资产'} query={q} active="assets" stats={statsData}>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="panel">
+        <div class="panel__head">
+          <span class="panel__title">资产</span>
+        </div>
+        <div class="field">
+          <span class="field__label">本资产内搜索</span>
+          <form method="get" action={`/asset/${assetId}`} data-autosubmit>
+            {tag && <input type="hidden" name="tag" value={tag} />}
+            <input type="text" name="q" value={q} placeholder="描述或 OCR 关键词" />
+          </form>
+        </div>
+        <div class="field">
+          <span class="field__label">标签快筛</span>
+          <div class="tag-groups">
+            {
+              tagCounts.map((item) => (
+                <a class:list={['chip', tag === item.name && 'is-on']} href={tagHref(item.name)}>
+                  <span>{item.name}</span>
+                  <span class="chip__count">{item.count}</span>
+                </a>
+              ))
+            }
+            {tagCounts.length === 0 && <span class="faint" style="font-size:11.5px">暂无标签</span>}
+          </div>
+        </div>
+        <a class="btn" href="/" style="margin-top:12px;width:100%;justify-content:center">
+          ← 返回资产库
+        </a>
+      </div>
+    </aside>
+
+    <section class="main">
+      {
+        !dbReady && (
+          <div class="notice">
+            <span>⚠</span>
+            <div>
+              <b>找不到数据库文件</b>
+              <p style="margin:6px 0 0">先运行 semantic-video analyze 入库。</p>
+            </div>
+          </div>
+        )
+      }
+
+      {loadError && (
+        <div class="notice">
+          <span>⚠</span>
+          <div>
+            <b>读取资产失败</b>
+            <p style="margin:6px 0 0">{loadError}</p>
+          </div>
+        </div>
+      )}
+
+      {
+        !asset && !loadError && (
+          <EmptyState
+            title="资产不存在"
+            hint="它可能已被删除，或者库文件被换成了另一个。"
+            actionHref="/"
+            actionLabel="返回资产库"
+          />
+        )
+      }
+
+      {
+        asset && (
+          <>
+            <div class="hero">
+              <div class="hero__cover">
+                {cover ? (
+                  <img
+                    src={cover}
+                    alt=""
+                    onerror="this.closest('.hero__cover').classList.add('cover--broken');this.remove()"
+                  />
+                ) : (
+                  <div class="cover__ph">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+                      <rect x="2.5" y="4.5" width="19" height="15" rx="2.5" />
+                      <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none" />
+                    </svg>
+                    无缩略图
+                  </div>
+                )}
+                {previewUnit !== null && (
+                  <button class="play-fab" type="button" data-open-unit={previewUnit} aria-label="预览">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5-11-6.5Z" /></svg>
+                  </button>
+                )}
+              </div>
+
+              <div class="hero__main">
+                <div class="toolbar">
+                  <span class:list={['badge', KIND_BADGE[asset.kind]]} style="position:static">
+                    {kindLabel}
+                  </span>
+                  {asset.has_audio === 1 && <span class="badge" style="position:static">含音轨</span>}
+                  {asset.analyzed_at && (
+                    <span class="faint" style="font-size:11.5px">
+                      分析于 {asset.analyzed_at.slice(0, 10)}
+                    </span>
+                  )}
+                </div>
+                <h1 class="hero__title">{asset.name}</h1>
+                <div class="hero__path">
+                  <code title={asset.path}>{asset.path}</code>
+                  <button class="copy-btn" type="button" data-copy={asset.path}>复制</button>
+                </div>
+
+                <div class="meta-grid">
+                  {asset.width > 0 && (
+                    <div class="meta-cell"><span>分辨率</span><b>{asset.width}×{asset.height}</b></div>
+                  )}
+                  {asset.fps > 0 && (
+                    <div class="meta-cell"><span>帧率</span><b>{asset.fps.toFixed(2)} fps</b></div>
+                  )}
+                  <div class="meta-cell"><span>时长</span><b>{fmtDuration(asset.duration)}</b></div>
+                  <div class="meta-cell"><span>大小</span><b>{fmtBytes(asset.size_bytes)}</b></div>
+                  <div class="meta-cell"><span>单元</span><b>{asset.unit_count}</b></div>
+                  {asset.sample_rate ? (
+                    <div class="meta-cell">
+                      <span>音频</span>
+                      <b>{(asset.sample_rate / 1000).toFixed(1)} kHz · {asset.channels ?? '—'} ch</b>
+                    </div>
+                  ) : (
+                    <div class="meta-cell"><span>总帧数</span><b>{asset.total_frames || '—'}</b></div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div class="section-head">
+              <h1>
+                片段
+                <small>
+                  {units.length > 0 ? `第 ${(page - 1) * limit + 1}–${(page - 1) * limit + units.length} 个` : '无'}
+                  {tag ? ` · 标签「${tag}」` : ''}
+                  {q ? ` · 关键词「${q}」` : ''}
+                </small>
+              </h1>
+              <div class="toolbar">
+                <button class="btn" type="button" data-gen-thumbs={asset.id}>生成缺失缩略图</button>
+                {q && <a class="btn btn--ghost" href={`/asset/${asset.id}`}>清除关键词</a>}
+              </div>
+            </div>
+
+            {units.length === 0 ? (
+              <EmptyState
+                title="没有匹配的片段"
+                hint={asset.unit_count === 0 ? '该资产还没有语义单元，先运行 semantic-video analyze。' : '换个关键词或清除标签筛选。'}
+                actionHref={`/asset/${asset.id}`}
+              />
+            ) : (
+              <div class="grid grid--clips">
+                {units.map((unit) => (
+                  <ClipCard unit={unit} />
+                ))}
+              </div>
+            )}
+
+            {units.length > 0 && (
+              <Pagination path={`/asset/${asset.id}`} params={params} page={page} hasMore={hasMore} />
+            )}
+          </>
+        )
+      }
+    </section>
+  </div>
+</Base>

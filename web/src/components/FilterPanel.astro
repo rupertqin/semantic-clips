@@ -1,0 +1,188 @@
+---
+import type { TagInfo } from '../lib/queries.ts';
+
+interface Props {
+  mode: 'assets' | 'units';
+  action: string;
+  params: URLSearchParams;
+  tags: TagInfo[];
+  assets?: { id: number; name: string; kind: string }[];
+  tagLimitPerGroup?: number;
+}
+
+const {
+  mode,
+  action,
+  params,
+  tags,
+  assets = [],
+  tagLimitPerGroup = 10,
+} = Astro.props;
+
+const kind = params.get('kind') ?? '';
+const q = params.get('q') ?? '';
+const minDuration = params.get('min_duration') ?? '';
+const maxDuration = params.get('max_duration') ?? '';
+const assetId = params.get('asset_id') ?? '';
+const excludeAds = params.get('exclude_ads') === '1';
+const selectedTags = new Set(params.getAll('tag'));
+
+const groups = new Map<string, TagInfo[]>();
+for (const tag of tags) {
+  const list = groups.get(tag.category) ?? [];
+  list.push(tag);
+  groups.set(tag.category, list);
+}
+const orderedGroups = [...groups.entries()]
+  .sort((a, b) => b[1].length - a[1].length)
+  .map(([category, list]) => ({
+    category,
+    tags: list.slice(0, tagLimitPerGroup),
+    hidden: Math.max(0, list.length - tagLimitPerGroup),
+  }));
+
+const kinds: { value: string; label: string }[] = [
+  { value: '', label: '全部' },
+  { value: 'video', label: '视频' },
+  { value: 'audio', label: '音频' },
+  { value: 'image', label: '图片' },
+];
+---
+
+<form class="panel" method="get" action={action} data-autosubmit>
+  <div class="panel__head">
+    <span class="panel__title">筛选</span>
+    <a class="panel__clear" href={action}>清除</a>
+  </div>
+
+  {
+    mode === 'units' && (
+      <label class="field">
+        <span class="field__label">关键词（描述 / OCR / 标签）</span>
+        <input type="text" name="q" value={q} placeholder="夜晚 孤独，空格分隔" data-debounce-search />
+      </label>
+    )
+  }
+
+  <div class="field">
+    <span class="field__label">媒体类型</span>
+    <div class="seg">
+      {
+        kinds.map((item) => (
+          <label class="seg__item">
+            <input
+              class="visually-hidden"
+              type="radio"
+              name="kind"
+              value={item.value}
+              checked={kind === item.value}
+            />
+            <span>{item.label}</span>
+          </label>
+        ))
+      }
+    </div>
+  </div>
+
+  {
+    mode === 'assets' ? (
+      <label class="field">
+        <span class="field__label">文件名 / 路径</span>
+        <input type="text" name="q" value={q} placeholder="如 Inception" />
+      </label>
+    ) : (
+      <>
+        <div class="field">
+          <span class="field__label">时长（秒）</span>
+          <div class="range">
+            <input
+              type="number"
+              name="min_duration"
+              min="0"
+              step="0.1"
+              value={minDuration}
+              placeholder="最短"
+              inputmode="decimal"
+            />
+            <span>–</span>
+            <input
+              type="number"
+              name="max_duration"
+              min="0"
+              step="0.1"
+              value={maxDuration}
+              placeholder="最长"
+              inputmode="decimal"
+            />
+          </div>
+        </div>
+
+        {
+          assets.length > 0 && (
+            <label class="field">
+              <span class="field__label">所属资产</span>
+              <select name="asset_id">
+                <option value="">全部资产</option>
+                {assets.map((asset) => (
+                  <option value={asset.id} selected={assetId === String(asset.id)}>
+                    {asset.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )
+        }
+
+        <label class="switch">
+          <input type="checkbox" name="exclude_ads" value="1" checked={excludeAds} />
+          <span>排除广告单元</span>
+        </label>
+      </>
+    )
+  }
+
+  {
+    orderedGroups.length > 0 && (
+      <div class="field">
+        <span class="field__label">
+          标签{selectedTags.size > 0 ? `（已选 ${selectedTags.size}）` : ''}
+        </span>
+        <div class="tag-groups">
+          {orderedGroups.map((group) => (
+            <div>
+              <div class="tag-group__label">{group.category}</div>
+              <div class="chips">
+                {group.tags.map((tag) => (
+                  <label class="chip">
+                    <input
+                      class="visually-hidden"
+                      type="checkbox"
+                      name="tag"
+                      value={tag.name}
+                      checked={selectedTags.has(tag.name)}
+                    />
+                    <span>{tag.name}</span>
+                    <span class="chip__count">{tag.count}</span>
+                  </label>
+                ))}
+                {group.hidden > 0 && <span class="chip chip--muted">+{group.hidden}</span>}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    )
+  }
+
+  {
+    selectedTags.size > 0 && (
+      <p class="faint" style="margin:10px 0 0;font-size:11px;line-height:1.6">
+        已选：{[...selectedTags].join(' / ')}
+      </p>
+    )
+  }
+
+  <button class="btn btn--primary" type="submit" style="margin-top:12px;width:100%;justify-content:center">
+    应用筛选
+  </button>
+</form>

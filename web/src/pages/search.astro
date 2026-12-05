@@ -1,0 +1,147 @@
+---
+import Base from '../layouts/Base.astro';
+import FilterPanel from '../components/FilterPanel.astro';
+import ClipCard from '../components/ClipCard.astro';
+import Pagination from '../components/Pagination.astro';
+import EmptyState from '../components/EmptyState.astro';
+import { dbExists } from '../lib/env.ts';
+import * as Q from '../lib/queries.ts';
+import { intParam, kindParam, numberParam } from '../lib/url.ts';
+
+const params = Astro.url.searchParams;
+const page = intParam(params, 'page', 1);
+const limit = 30;
+const q = params.get('q') ?? '';
+const tags = params.getAll('tag');
+const kind = kindParam(params);
+const assetId = numberParam(params, 'asset_id');
+const minDuration = numberParam(params, 'min_duration');
+const maxDuration = numberParam(params, 'max_duration');
+const excludeAds = params.get('exclude_ads') === '1';
+
+const dbReady = dbExists();
+let loadError: string | null = null;
+let statsData: Q.Stats | null = null;
+let tagList: Q.TagInfo[] = [];
+let assets: { id: number; name: string; kind: string }[] = [];
+let items: Q.UnitRow[] = [];
+let hasMore = false;
+let elapsed = 0;
+
+if (dbReady) {
+  const started = Date.now();
+  try {
+    statsData = Q.stats();
+    tagList = Q.listTags();
+    assets = Q.assetOptions();
+    const result = Q.searchUnits({
+      q,
+      tags,
+      kind,
+      assetId,
+      minDuration,
+      maxDuration,
+      excludeAds,
+      limit,
+      offset: (page - 1) * limit,
+    });
+    items = result.items;
+    hasMore = result.hasMore;
+  } catch (error) {
+    loadError = error instanceof Error ? error.message : String(error);
+  }
+  elapsed = Date.now() - started;
+}
+
+const filters = [
+  q ? `关键词「${q}」` : '',
+  kind ? `类型 ${kind}` : '',
+  tags.length ? `标签 ${tags.join(' / ')}` : '',
+  assetId ? `资产 #${assetId}` : '',
+  minDuration !== undefined || maxDuration !== undefined
+    ? `时长 ${minDuration ?? 0}–${maxDuration ?? '∞'}s`
+    : '',
+  excludeAds ? '排除广告' : '',
+]
+  .filter(Boolean)
+  .join(' · ');
+---
+
+<Base title="单元检索" query={q} active="search" stats={statsData}>
+  <div class="shell">
+    <aside class="sidebar">
+      <FilterPanel mode="units" action="/search" params={params} tags={tagList} assets={assets} />
+    </aside>
+
+    <section class="main">
+      <div class="section-head">
+        <h1>
+          单元检索
+          <small>
+            {dbReady
+              ? `${statsData?.units ?? 0} 个语义单元可检索${q ? ` · 关键词「${q}」` : ''}`
+              : '等待数据库'}
+          </small>
+        </h1>
+        <div class="toolbar">
+          <span class="result-meta">
+            {dbReady && !loadError ? `本次 ${items.length} 条${hasMore ? '+' : ''} · ${elapsed} ms` : ''}
+          </span>
+        </div>
+      </div>
+
+      {
+        !dbReady && (
+          <div class="notice">
+            <span>⚠</span>
+            <div>
+              <b>找不到数据库文件</b>
+              <p style="margin:6px 0 0">
+                先运行 <code>semantic-video analyze &lt;媒体目录&gt;</code> 入库。
+              </p>
+            </div>
+          </div>
+        )
+      }
+
+      {
+        loadError && (
+          <div class="notice">
+            <span>⚠</span>
+            <div>
+              <b>检索失败</b>
+              <p style="margin:6px 0 0">{loadError}</p>
+            </div>
+          </div>
+        )
+      }
+
+      {filters && <div class="result-meta">{filters}</div>}
+
+      {
+        dbReady && !loadError && items.length === 0 && (
+          <EmptyState
+            title="没有匹配的单元"
+            hint="关键词会在描述、OCR 与标签里做中文双字匹配；也可以只用标签筛选，或放宽时长限制。"
+            actionHref="/search"
+            actionLabel="清除条件"
+          />
+        )
+      }
+
+      {
+        items.length > 0 && (
+          <div class="grid grid--clips">
+            {items.map((unit) => (
+              <ClipCard unit={unit} showAsset />
+            ))}
+          </div>
+        )
+      }
+
+      {dbReady && !loadError && items.length > 0 && (
+        <Pagination path="/search" params={params} page={page} hasMore={hasMore} />
+      )}
+    </section>
+  </div>
+</Base>

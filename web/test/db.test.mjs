@@ -1,0 +1,166 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sv-web-test-'));
+const dbFile = path.join(dir, 'semantic_video.db');
+process.env.SEMANTIC_VIDEO_DB = dbFile;
+process.env.SEMANTIC_VIDEO_OUTPUT = dir;
+
+const { makeTestDb } = await import('./fixtures.mjs');
+makeTestDb(dbFile);
+
+const Q = await import('../src/lib/queries.ts');
+const W = await import('../src/lib/write.ts');
+const { closeDb } = await import('../src/lib/db.ts');
+
+test.after(() => {
+  closeDb();
+  for (const name of ['semantic_video.db', 'semantic_video.db-wal', 'semantic_video.db-shm']) {
+    try {
+      fs.rmSync(path.join(dir, name), { force: true });
+    } catch {
+      /* 忽略 */
+    }
+  }
+  try {
+    fs.rmdirSync(dir);
+  } catch {
+    /* 目录非空就留着 */
+  }
+});
+
+test('stats：按类型统计资产与单元数', () => {
+  const s = Q.stats();
+  assert.equal(s.video, 1);
+  assert.equal(s.audio, 1);
+  assert.equal(s.image, 1);
+  assert.equal(s.units, 5);
+  assert.equal(s.ads, 1);
+});
+
+test('listAssets：类型过滤、标签 AND、has_more', () => {
+  assert.equal(Q.listAssets({}).items.length, 3);
+  const video = Q.listAssets({ kind: 'video' });
+  assert.equal(video.items.length, 1);
+  assert.equal(video.items[0].name, 'a.mp4');
+  assert.equal(video.items[0].unit_count, 3);
+
+  const byTag = Q.listAssets({ tags: ['夜晚'] });
+  assert.deepEqual(byTag.items.map((item) => item.id), [1]);
+
+  const page = Q.listAssets({ limit: 2 });
+  assert.equal(page.items.length, 2);
+  assert.equal(page.hasMore, true);
+});
+
+test('searchUnits：中文双字命中描述，并按 bm25 返回', () => {
+  const result = Q.searchUnits({ q: '夜晚' });
+  const ids = result.items.map((item) => item.id);
+  assert.ok(ids.includes(1));
+  assert.ok(result.items.every((item) => Array.isArray(item.tags)));
+});
+
+test('searchUnits：同义词扩展（深夜 -> 夜晚）', () => {
+  const ids = Q.searchUnits({ q: '深夜' }).items.map((item) => item.id);
+  assert.ok(ids.includes(1));
+});
+
+test('searchUnits：标签 AND、类型、时长与排除广告', () => {
+  assert.deepEqual(Q.searchUnits({ tags: ['夜晚', '孤独'] }).items.map((i) => i.id), [1]);
+  assert.deepEqual(Q.searchUnits({ tags: ['夜晚', '人物'] }).items.map((i) => i.id), [1]);
+  assert.deepEqual(Q.searchUnits({ tags: ['夜晚', '森林'] }).items.map((i) => i.id), []);
+
+  assert.deepEqual(Q.searchUnits({ kind: 'image' }).items.map((i) => i.id), [4]);
+  assert.deepEqual(Q.searchUnits({ minDuration: 9 }).items.map((i) => i.id), [1, 3, 5]);
+
+  const withAds = Q.searchUnits({}).items.map((i) => i.id);
+  assert.ok(withAds.includes(2));
+  const noAds = Q.searchUnits({ excludeAds: true }).items.map((i) => i.id);
+  assert.ok(!noAds.includes(2));
+});
+
+test('searchUnits：分页多取一条判断 hasMore', () => {
+  const first = Q.searchUnits({ limit: 2 });
+  assert.equal(first.items.length, 2);
+  assert.equal(first.hasMore, true);
+  const second = Q.searchUnits({ limit: 2, offset: 4 });
+  assert.equal(second.items.length, 1);
+  assert.equal(second.hasMore, false);
+});
+
+test('searchUnits：OCR 与标签也参与检索', () => {
+  const ocr = Q.searchUnits({ q: 'SHANGHAI' }).items.map((i) => i.id);
+  assert.ok(ocr.includes(1));
+  const tag = Q.searchUnits({ q: '森林' }).items.map((i) => i.id);
+  assert.ok(tag.includes(3));
+});
+
+test('searchUnits：单字走 LIKE 兜底', () => {
+  const ids = Q.searchUnits({ q: '雾' }).items.map((i) => i.id);
+  assert.deepEqual(ids, []);
+  const hit = Q.searchUnits({ q: '夜' }).items.map((i) => i.id);
+  assert.ok(hit.includes(1));
+});
+
+test('searchUnits：单字词与双字词混排时 LIKE 条件参与 AND', () => {
+  // 「夜晚」走 FTS，「雾」只能 LIKE 兜底；两者必须同时满足（与 Python search_units 同口径）。
+  assert.deepEqual(Q.searchUnits({ q: '夜晚 雾' }).items.map((i) => i.id), []);
+  assert.ok(Q.searchUnits({ q: '夜晚 街道' }).items.map((i) => i.id).includes(1));
+});
+
+test('getUnit：详情含标签、特征与邻居', () => {
+  const unit = Q.getUnit(1);
+  assert.ok(unit);
+  assert.equal(unit.asset_name, 'a.mp4');
+  assert.equal(unit.tags.length, 3);
+  assert.equal(unit.neighbors.prev, null);
+  assert.equal(unit.neighbors.next, 2);
+  assert.equal(unit.features?.brightness, 42.5);
+});
+
+test('listUnitsOfAsset：按标签过滤', () => {
+  const result = Q.listUnitsOfAsset(1, { tag: '森林' });
+  assert.deepEqual(result.items.map((i) => i.id), [3]);
+});
+
+test('addUserTag：写 source=user 并同步 FTS', () => {
+  const result = W.addUserTag(1, '测试标签');
+  assert.equal(result.source, 'user');
+  const unit = Q.getUnit(1);
+  assert.ok(unit.tags.some((tag) => tag.name === '测试标签' && tag.source === 'user'));
+  const fts = Q.searchUnits({ q: '测试标签' }).items.map((i) => i.id);
+  assert.ok(fts.includes(1));
+});
+
+test('removeUserTag：机器标签不可删，人工标签可删', () => {
+  const machine = W.removeUserTag(1, '夜晚');
+  assert.equal(machine.removed, false);
+  assert.equal(machine.reason, 'machine');
+
+  const user = W.removeUserTag(1, '测试标签');
+  assert.equal(user.removed, true);
+  const unit = Q.getUnit(1);
+  assert.ok(!unit.tags.some((tag) => tag.name === '测试标签'));
+});
+
+test('updateUserDescription：写 user 来源、可重复修改并重建索引', () => {
+  W.updateUserDescription(1, '人工描述 夜晚 街道');
+  let unit = Q.getUnit(1);
+  assert.equal(unit.description_source, 'user');
+  assert.equal(unit.description, '人工描述 夜晚 街道');
+  const hit = Q.searchUnits({ q: '人工描述' }).items.map((i) => i.id);
+  assert.ok(hit.includes(1));
+
+  W.updateUserDescription(1, '再改一次 孤独');
+  unit = Q.getUnit(1);
+  assert.equal(unit.description, '再改一次 孤独');
+  assert.ok(Q.searchUnits({ q: '人工描述' }).items.map((i) => i.id).length === 0);
+});
+
+test('addUserTag：空名字/超长名字被拒绝', () => {
+  assert.throws(() => W.addUserTag(1, '   '), /不能为空/);
+  assert.throws(() => W.addUserTag(1, 'x'.repeat(40)), /过长/);
+});

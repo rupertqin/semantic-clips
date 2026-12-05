@@ -1,0 +1,25 @@
+{
+  "name": "semantic-video-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "semantic-video 本地媒体后台（Astro SSR，直连 SQLite）",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "start": "node ./dist/server/entry.mjs",
+    "serve": "npm run build && npm run start",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@astrojs/node": "^9.5.5",
+    "astro": "^5.18.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.23.4"
+  }
+}
